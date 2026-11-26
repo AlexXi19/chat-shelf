@@ -1,0 +1,818 @@
+import AppKit
+import SwiftUI
+import Carbon
+import ApplicationServices
+
+struct Chat: Decodable, Identifiable, Hashable {
+    let app, key, title, project, status: String
+    let host: String?
+    let time: Double
+    var unread: Bool? = nil
+    var projectKey: String? = nil
+    var projectHost: String? = nil
+    var workingSince: Double? = nil
+    var preview: String? = nil
+    var previewKind: String? = nil
+    var requestText: String? = nil
+    var isFork: Bool? = nil
+    var observedStart = false
+    enum CodingKeys: String, CodingKey {
+        case app,key,title,project,status,host,time,unread,projectKey,projectHost,workingSince,preview,previewKind,requestText,isFork
+    }
+    var isWorking: Bool { status == "Working" }
+    var attention: String? {
+        switch status {
+        case "Needs input": return "等你输入"
+        case "Needs approval": return "等你审批"
+        default: return nil
+        }
+    }
+    var forkBase: String? {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.lowercased().hasSuffix("(fork)") {
+            return String(clean.dropLast(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return isFork == true ? clean : nil
+    }
+    var displayTitle: String {
+        guard let base = forkBase else { return title }
+        return base.isEmpty ? "(fork)" : base + " (fork)"
+    }
+    static func ordered(_ a: Chat, _ b: Chat) -> Bool {
+        if a.isWorking != b.isWorking { return a.isWorking }
+        return a.time == b.time ? a.id < b.id : a.time > b.time
+    }
+    var id: String { app + ":" + (host ?? "") + ":" + key }
+    var bundle: String { app == "Codex" ? "com.openai.codex" : app == "Claude Code" ? "com.anthropic.claudefordesktop" : "com.google.antigravity" }
+
+}
+struct Snapshot: Decodable { let rows: [Chat]; let notice: String }
+
+func attribute(_ el: AXUIElement, _ name: String) -> AnyObject? {
+    var result: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el,name as CFString,&result) == .success else { return nil }
+    return result
+}
+func string(_ e: AXUIElement, _ key: String) -> String {
+    let item = attribute(e,key)
+    if let u = item as? URL { return u.absoluteString }
+    return item as? String ?? ""
+}
+func children(_ e: AXUIElement) -> [AXUIElement] { attribute(e,"AXChildren") as? [AXUIElement] ?? [] }
+func find(_ root: AXUIElement, limit: Int = 4800, _ match: (AXUIElement,String)->Bool) -> AXUIElement? {
+    var queue = [root], i = 0
+    while i < queue.count && i < limit {
+        let node = queue[i]; i += 1
+        let role = string(node,"AXRole")
+        if match(node,role) { return node }
+        if !["AXStaticText","AXImage","AXTextField","AXTextArea","AXTable","AXMenuBar"].contains(role) {
+            queue.append(contentsOf:children(node))
+        }
+    }
+    return nil
+}
+func targetWindow(_ app: NSRunningApplication, _ chat: Chat) -> AXUIElement? {
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(root,1)
+    AXUIElementSetAttributeValue(root,"AXManualAccessibility" as CFString,kCFBooleanTrue)
+    let windows = attribute(root,"AXWindows") as? [AXUIElement] ?? []
+    if chat.app == "Antigravity" {
+        if let host = chat.host, host != "local" {
+            return windows.first { string($0,"AXTitle").contains("(SSH: \(host))") }
+        }
+        return windows.first { !string($0,"AXTitle").contains("(SSH: ") }
+    }
+    return windows.first
+}
+func idInURL(_ raw: String, _ key: String) -> Bool {
+    guard let url = URL(string:raw) else { return false }
+    return url.pathComponents.contains(key) || URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.contains(where:{$0.value == key}) == true
+}
+func linkFor(_ root: AXUIElement, _ chat: Chat) -> AXUIElement? {
+    find(root) { e, role in role == "AXLink" && (idInURL(string(e,"AXURL"),chat.key) || idInURL(string(e,"AXValue"),chat.key)) }
+}
+func composer(_ root: AXUIElement) -> AXUIElement? {
+    var editors:[AXUIElement] = []
+    let known = find(root) { e, role in
+        guard role == "AXTextArea" || role == "AXTextField" else { return false }
+        let label = ["AXTitle","AXDescription","AXPlaceholderValue","AXHelp","AXDOMIdentifier"].map {string(e,$0)}.joined(separator:" ").lowercased()
+        if role == "AXTextArea" { editors.append(e) }
+        return ["message input","message claude","prompt","reply","follow-up","follow up","ask anything","send a message","prompt-textarea","message composer"].contains { label.contains($0) }
+            && !label.contains("search")
+    }
+    return known ?? (editors.count == 1 ? editors[0] : nil)
+}
+
+func editorIsFocused(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
+    if attribute(box,"AXFocused") as? Bool == true { return true }
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    guard let raw=attribute(root,"AXFocusedUIElement"), CFGetTypeID(raw)==AXUIElementGetTypeID() else {return false}
+    var node = raw as! AXUIElement
+    for _ in 0..<6 {
+        if CFEqual(node,box) {return true}
+        guard let parent=attribute(node,"AXParent"), CFGetTypeID(parent)==AXUIElementGetTypeID() else {break}
+        node=parent as! AXUIElement
+    }
+    return false
+}
+func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
+    if editorIsFocused(box,app:app) {return true}
+    AXUIElementSetAttributeValue(box,kAXFocusedAttribute as CFString,kCFBooleanTrue)
+    return editorIsFocused(box, app:app)
+}
+
+@MainActor final class Inbox: ObservableObject {
+    @Published var rows:[Chat] = []
+    @Published var notice = "Loading conversations…"
+    @Published var feedback = ""
+    @Published var selected = ""
+    var process: Process?
+    var opening: Task<Void,Never>?
+    private var firstSeen: [String: Double] = [:]
+    func update(_ incoming: [Chat], now: Double = Date().timeIntervalSince1970) {
+        var observed: [String: Double] = [:]
+        let sorted = incoming.map { original in
+            var chat = original
+            if chat.isWorking {
+                let start = firstSeen[chat.id] ?? now
+                observed[chat.id] = start
+                if !(chat.workingSince.map { $0 > 0 && $0 <= now } ?? false) {
+                    chat.workingSince = start
+                    chat.observedStart = true
+                }
+            }
+            return chat
+        }.sorted(by: Chat.ordered)
+        firstSeen = observed
+        if rows != sorted { rows = sorted }
+    }
+    func start() {
+        guard let script = Bundle.main.url(forResource:"feed",withExtension:"py") else { return }
+        let pipe = Pipe(), p = Process()
+        p.executableURL = URL(fileURLWithPath:"/usr/bin/python3"); p.arguments = ["-B",script.path]
+        p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+        process = p
+        do { try p.run() } catch { notice = error.localizedDescription; return }
+        Task {
+            do { for try await line in pipe.fileHandleForReading.bytes.lines {
+                guard let snap = try? JSONDecoder().decode(Snapshot.self, from: Data(line.utf8)) else {
+                    notice = "Could not read this refresh."
+                    continue
+                }
+                update(snap.rows)
+                if notice != snap.notice { notice = snap.notice }
+            }; notice = "Refresh stopped. Reopen Chat Shelf to reconnect." }
+            catch { notice = "Could not refresh chat data." }
+        }
+    }
+    func select(_ chat: Chat) {
+        opening?.cancel()
+        selected = chat.id; feedback = ""
+        opening = Task { await open(chat) }
+    }
+    func pause(_ ms:Int) async { try? await Task.sleep(nanoseconds:UInt64(ms)*1_000_000) }
+    func open(_ chat: Chat) async {
+        guard let target = NSWorkspace.shared.urlForApplication(withBundleIdentifier:chat.bundle) else { feedback = "App unavailable"; return }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        let url:URL?
+        if chat.app == "Codex" { url = URL(string:"codex://threads/"+chat.key) }
+        else if chat.app == "Claude Code" {
+            var c=URLComponents(); c.scheme="claude"; c.host="code"; c.path="/continue"
+            c.queryItems=[URLQueryItem(name:"session",value:chat.key)]; url=c.url
+        } else { url=nil }
+        do {
+            let app:NSRunningApplication
+            if let url { app = try await NSWorkspace.shared.open([url],withApplicationAt:target,configuration:config) }
+            else if let live = NSRunningApplication.runningApplications(withBundleIdentifier:chat.bundle).first { app=live; app.unhide(); NSApp.yieldActivation(to:app); app.activate(options:[]) }
+            else { app=try await NSWorkspace.shared.openApplication(at:target,configuration:config) }
+            guard !Task.isCancelled else { return }
+            if !AXIsProcessTrusted() {
+                let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(options)
+                feedback = "Enable Chat Shelf in Accessibility, then click the chat again."
+                return
+            }
+            await pause(350)
+            guard !Task.isCancelled, let win=targetWindow(app,chat) else { feedback="Open the source workspace, then click again.";return }
+            AXUIElementPerformAction(win,kAXRaiseAction as CFString)
+            if chat.app=="Antigravity" {
+                let web = find(win,limit:40) { _,r in r == "AXWebArea" }
+                if !idInURL(web.map {string($0,"AXURL")} ?? "",chat.key) {
+                    let scope = find(win,limit:100) { e,_ in string(e,"AXDescription")=="Sidebar" || string(e,"AXTitle")=="Sidebar" }
+                    var link = linkFor(scope ?? win,chat)
+                    if link == nil {
+                        if let toggle = find(win, limit: 170, { e,r in r == "AXButton" && (string(e,"AXDescription")=="Search Conversations" || string(e,"AXTitle")=="Search Conversations") }) {
+                            AXUIElementPerformAction(toggle,kAXPressAction as CFString)
+                            await pause(200)
+                            if let input = find(win, limit: 700, { e,r in
+                                ["AXTextField","AXComboBox"].contains(r) && ["AXTitle","AXDescription","AXPlaceholderValue"].map{string(e,$0)}.joined().lowercased().contains("search")
+                            }) {
+                                AXUIElementSetAttributeValue(input,kAXValueAttribute as CFString,chat.title as CFString)
+                                await pause(400)
+                                link = linkFor(win,chat)
+                            }
+                        }
+                    }
+                    guard let link, AXUIElementPerformAction(link,kAXPressAction as CFString) == .success else {
+                        feedback = "Open this project in the Antigravity sidebar so its chat link is available."; return
+                    }
+                }
+            }
+            for _ in 0..<12 {
+                await pause(180)
+                guard !Task.isCancelled else { return }
+                let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                if front != chat.bundle { if front == Bundle.main.bundleIdentifier { app.activate(options:[]) } else { feedback = "Focus moved to another app."; return } }
+                guard let w = targetWindow(app,chat) else {continue}
+                let web = find(w,limit:110, { e,r in
+                    guard r=="AXWebArea" else {return false}
+                    return idInURL(string(e,"AXURL"),chat.key) || string(e,"AXTitle").localizedCaseInsensitiveContains(chat.title)
+                })
+                // Antigravity must confirm the selected ID or title after pressing a link.
+                if chat.app=="Antigravity" && web == nil {continue}
+                if web == nil {await pause(300)}
+                guard !Task.isCancelled, let box=composer(web ?? w) else {continue}
+                if focusEditor(box,app:app) { feedback=""; UserDefaults.standard.set(chat.id, forKey:"lastFocusedChat"); return }
+            }
+            feedback="Chat opened. Click its message box to type."
+        } catch { feedback=error.localizedDescription }
+    }
+}
+@MainActor
+enum SourceIcons {
+    static let icons: [String: NSImage] = {
+        var result: [String: NSImage] = [:]
+        for bundle in ["com.openai.codex", "com.anthropic.claudefordesktop", "com.google.antigravity"] {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) {
+                result[bundle] = NSWorkspace.shared.icon(forFile: url.path)
+            }
+        }
+        return result
+    }()
+}
+
+func activityTime(_ timestamp: Double, at now: Date) -> String {
+    guard timestamp > 0 else { return "" }
+    let date = Date(timeIntervalSince1970: timestamp)
+    let minutes = max(0, Int(now.timeIntervalSince(date)) / 60)
+    if minutes < 1 { return "now" }
+    if minutes < 60 { return "\(minutes)m" }
+    if Calendar.current.isDate(date, inSameDayAs: now) { return "\(minutes / 60)h" }
+    if let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now),
+       Calendar.current.isDate(date, inSameDayAs: yesterday) { return "Yesterday" }
+    if Calendar.current.component(.year, from: date) == Calendar.current.component(.year, from: now) {
+        return date.formatted(.dateTime.month(.abbreviated).day())
+    }
+    return date.formatted(.dateTime.year(.twoDigits).month(.abbreviated).day())
+}
+
+func workingTime(_ chat: Chat, at now: Date) -> String {
+    guard let start = chat.workingSince else { return "Working" }
+    let minutes = max(0, Int(now.timeIntervalSince1970 - start) / 60)
+    if minutes < 1 { return chat.observedStart ? "Working" : "Working · <1m" }
+    let elapsed = minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h \(minutes % 60)m"
+    return "Working · " + elapsed + (chat.observedStart ? "+" : "")
+}
+
+enum ShelfPalette {
+    static func rgb(_ value: Int) -> Color {
+        Color(.sRGB, red: Double((value >> 16) & 255) / 255,
+              green: Double((value >> 8) & 255) / 255,
+              blue: Double(value & 255) / 255, opacity: 1)
+    }
+    static func source(_ app: String) -> Color {
+        switch app {
+        case "Antigravity": return rgb(0xBB9AF7)
+        case "Claude Code": return rgb(0xFF9E64)
+        case "Codex": return rgb(0x7AA2F7)
+        default: return Color.secondary
+        }
+    }
+}
+
+enum ShelfTheme: String, CaseIterable {
+    case light = "Light"
+    case soft = "Soft"
+    case crisp = "Crisp"
+    case agent = "Agent Contrast"
+    case system = "System"
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        default: return .dark
+        }
+    }
+
+    var palette: ShelfColors {
+        switch self {
+        case .light: return ShelfColors(0xFAFAF8, 0xFAFAF8, 0x232527, 0x55595D, 0x00746B, 0x357FE9, 0xFFFFFF, 0xFFFFFF, 0xCDD5D1)
+        case .soft: return ShelfColors(0x343641, 0x282A33, 0xF5F3F6, 0xC1C2CB, 0x8AE1CD, 0x8DB9FF, 0x464F66, 0x404455, 0x626A7C)
+        case .crisp: return ShelfColors(0x1D1F20, 0x1D1F20, 0xF2F2F1, 0xB1B2B2, 0x95D8CA, 0x86B8FF, 0x303437, 0x303437, 0xAECEFF)
+        case .agent, .system: return ShelfColors(0x202124, 0x202124, 0xF0F3F6, 0xB7C0CA, 0x86DDD1, 0x71ADFF, 0x303844, 0x303844, 0xA9B9C9)
+        }
+    }
+}
+
+struct ShelfColors {
+    let background, backgroundEnd, title, secondary, working, unread, selected, selectedEnd, outline: Color
+    init(_ base: Int, _ end: Int, _ ink: Int, _ muted: Int, _ active: Int, _ dot: Int, _ selection: Int, _ selectionEnd: Int, _ border: Int) {
+        background = ShelfPalette.rgb(base); backgroundEnd = ShelfPalette.rgb(end)
+        title = ShelfPalette.rgb(ink); secondary = ShelfPalette.rgb(muted)
+        working = ShelfPalette.rgb(active); unread = ShelfPalette.rgb(dot)
+        selected = ShelfPalette.rgb(selection); selectedEnd = ShelfPalette.rgb(selectionEnd)
+        outline = ShelfPalette.rgb(border)
+    }
+}
+
+struct WorkingSignal: View {
+    let label: String
+    let color: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var rotating = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ZStack {
+                Circle().stroke(color.opacity(0.28), lineWidth: 1.6)
+                Circle().trim(from: 0, to: 0.42)
+                    .stroke(color, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                    .rotationEffect(.degrees(rotating && !reduceMotion ? 275 : -85))
+            }
+            .frame(width: 9, height: 9)
+            Text(label).font(.system(size: 10, weight: .medium))
+        }
+        .foregroundStyle(color)
+        .onAppear {
+            if !reduceMotion {
+                withAnimation(.linear(duration: 1.15).repeatForever(autoreverses: false)) { rotating = true }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+    }
+}
+
+struct ChatRow: View {
+    let chat: Chat
+    let selected: Bool
+    let theme: ShelfTheme
+    private var contrast: Bool { theme != .system }
+    private var colors: ShelfColors { theme.palette }
+    let action: () -> Void
+    @State private var hovered = false
+
+    private var detail: String? {
+        guard let text = chat.preview?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty, text.caseInsensitiveCompare(chat.title) != .orderedSame else { return nil }
+        return text
+    }
+
+    @ViewBuilder private var rowTitle: some View {
+        if let base = chat.forkBase {
+            ViewThatFits(in: .horizontal) {
+                Text(chat.displayTitle.replacingOccurrences(of: "\n", with: " ")).lineLimit(1).fixedSize()
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text(base.replacingOccurrences(of: "\n", with: " "))
+                        .lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: "(fork)").fixedSize()
+                }
+            }
+        } else {
+            Text(chat.title.replacingOccurrences(of: "\n", with: " "))
+                .lineLimit(contrast ? 2 : 1).multilineTextAlignment(.leading)
+        }
+    }
+
+    @Environment(\.colorScheme) private var scheme
+    private var attentionColor: Color { ShelfPalette.rgb(scheme == .light ? 0x865209 : 0xF4C472) }
+    private var requestLine: String? {
+        chat.attention.map { label in
+            guard let text = chat.requestText, !text.isEmpty else { return label }
+            return label + " · " + text
+        }
+    }
+
+    @ViewBuilder private var previewLine: some View {
+        if let detail, !contrast || chat.isWorking || chat.unread == true || selected {
+            Text((chat.previewKind == "Last turn summary" ? "Last turn · " : "") + detail)
+                .font(.system(size: 11)).foregroundStyle(contrast ? colors.secondary : Color.secondary)
+                .lineLimit(1).truncationMode(.tail)
+        }
+    }
+
+    private var tooltip: String {
+        let preview = detail.map { (chat.previewKind ?? "Latest message") + " · " + $0 }
+        let time = Date(timeIntervalSince1970: chat.time).formatted()
+        let observed = chat.observedStart ? "Duration since Chat Shelf first observed this run" : nil
+        return [chat.displayTitle, chat.app + " · " + time, observed, requestLine ?? preview]
+            .compactMap { $0 }.joined(separator: "\n")
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { tick in
+            let stamp = activityTime(chat.time, at: tick.date)
+            let state = chat.isWorking ? workingTime(chat, at: tick.date) : stamp
+            let description = [chat.displayTitle, chat.app, chat.unread == true ? "Unread" : "", state, requestLine ?? detail ?? ""]
+                .filter { !$0.isEmpty }.joined(separator: ", ")
+            Button(action: action) {
+                HStack(alignment: .top, spacing: 8) {
+                    Group {
+                        if let icon = SourceIcons.icons[chat.bundle] {
+                            Image(nsImage: icon).resizable().interpolation(.high)
+                        } else {
+                            Image(systemName: "bubble.left")
+                        }
+                    }
+                    .frame(width: 16, height: 16)
+                    .padding(2)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(theme == .agent ? ShelfPalette.source(chat.app).opacity(0.16) : Color.clear))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(theme == .agent ? ShelfPalette.source(chat.app) : Color.clear, lineWidth: 1))
+                    .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: theme == .soft ? 2 : 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            rowTitle.font(.system(size: 13, weight: chat.unread == true ? .semibold : .regular))
+                            Spacer(minLength: 0)
+                            if chat.attention != nil {
+                                Image(systemName: "questionmark.bubble.fill")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(attentionColor).fixedSize().accessibilityHidden(true)
+                            } else if chat.unread == true {
+                                Circle().fill(contrast ? colors.unread : Color.blue).frame(width: 6, height: 6)
+                            }
+                            if chat.isWorking && contrast {
+                                WorkingSignal(label: state == "Working" ? state : state.replacingOccurrences(of: "Working · ", with: ""), color: colors.working)
+                                    .fixedSize()
+                            } else if !chat.isWorking {
+                                Text(stamp).font(.system(size: 10)).foregroundStyle(contrast ? colors.secondary : Color.secondary).fixedSize()
+                            }
+                        }
+                        if chat.isWorking && !contrast { WorkingSignal(label: state, color: .teal) }
+                        previewLine
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 9).padding(.vertical, 7)
+                .frame(minHeight: 35)
+                .contentShape(Rectangle())
+                .background {
+                    let form = RoundedRectangle(cornerRadius: theme == .crisp ? 3 : 6)
+                    if selected && contrast {
+                        form.fill(LinearGradient(colors: [colors.selected, colors.selectedEnd], startPoint: .leading, endPoint: .trailing))
+                            .shadow(color: .black.opacity(theme == .light ? 0.1 : 0), radius: 2, y: 1)
+                        if theme == .crisp {
+                            form.fill(colors.outline).frame(width: 2).frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            form.strokeBorder(colors.outline, lineWidth: 1)
+                        }
+                    } else {
+                        form.fill(selected ? Color.accentColor.opacity(0.13) : Color.primary.opacity(hovered ? 0.055 : 0))
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .help(tooltip)
+            .accessibilityLabel(description)
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+@MainActor final class LauncherSelection: ObservableObject {
+    @Published var id: String?
+    func reset(_ chats: [Chat]) { id = chats.first?.id }
+    func step(_ offset: Int, in chats: [Chat]) {
+        guard !chats.isEmpty else { id = nil; return }
+        let index = chats.firstIndex { $0.id == id } ?? 0
+        let next = min(chats.count - 1, max(0, index + offset))
+        id = chats[next].id
+    }
+}
+
+enum ListMode: String, CaseIterable {
+    case recents = "Recents", app = "By app", project = "By project"
+}
+
+struct ChatGroup: Identifiable {
+    let id: [String]
+    let title: String
+    let subtitle: String?
+    let chats: [Chat]
+
+    static func groups(_ rows: [Chat], mode: ListMode) -> [ChatGroup] {
+        let buckets = Dictionary(grouping: rows) { chat in
+            mode == .app ? [chat.app] : [chat.app, chat.projectHost ?? chat.host ?? "local", chat.projectKey ?? chat.project]
+        }
+        return buckets.compactMap { id, chats in
+            guard let first = chats.first else { return nil }
+            let name = first.project == "Recents" ? "Unfiled" : (first.project as NSString).lastPathComponent
+            let host = first.projectHost ?? first.host
+            let subtitle = [first.app, host == "local" ? nil : host].compactMap { $0 }.joined(separator: " · ")
+            return ChatGroup(id: id, title: mode == .app ? first.app : name,
+                             subtitle: mode == .project ? subtitle : nil, chats: chats)
+        }.sorted { Chat.ordered($0.chats[0], $1.chats[0]) }
+    }
+}
+
+struct RecentChats: View {
+    @ObservedObject var store: Inbox
+    @ObservedObject var selection: LauncherSelection
+    let launcher: Bool
+    let hotkey: String?
+    let openLauncher: () -> Void
+    let choose: (Chat) -> Void
+
+    @Environment(\.colorScheme) private var inheritedScheme
+    @AppStorage("chatShelfTheme") private var theme: ShelfTheme = .soft
+    private var contrast: Bool { theme != .system }
+    @AppStorage("chatShelfListMode") private var savedMode = ListMode.recents.rawValue
+    @State private var expanded: Set<[String]> = []
+    @State private var groupLimits: [[String]: Int] = [:]
+    @State private var workingLimit = 10
+    @State private var groupCount = 10
+    private var mode: ListMode { launcher ? .recents : ListMode(rawValue: savedMode) ?? .recents }
+
+    private func row(_ chat: Chat) -> some View {
+        ChatRow(chat: chat, selected: launcher ? selection.id == chat.id : store.selected == chat.id,
+                theme: theme, action: { choose(chat) }).id(chat.id)
+    }
+
+    private func more(_ remaining: Int, action: @escaping () -> Void) -> some View {
+        Button("Load \(min(10, remaining)) more", action: action)
+            .font(.callout).buttonStyle(.plain).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity).padding(.vertical, 8)
+    }
+
+    @ViewBuilder private func grouped() -> some View {
+        let working = store.rows.prefix(while: { $0.isWorking })
+        ForEach(working.prefix(workingLimit)) { row($0) }
+        if working.count > workingLimit {
+            more(working.count - workingLimit) { workingLimit += 10 }
+        }
+        let groups = ChatGroup.groups(Array(store.rows.dropFirst(working.count)), mode: mode)
+        if !working.isEmpty && !groups.isEmpty { Divider().padding(.vertical, 5) }
+        ForEach(groups.prefix(groupCount)) { group in
+            let open = expanded.contains(group.id)
+            Button {
+                if open { expanded.remove(group.id) } else { expanded.insert(group.id) }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary).frame(width: 10)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(group.title).lineLimit(1)
+                        if let subtitle = group.subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
+                    }
+                    Spacer()
+                    Text(String(group.chats.count)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }.padding(.horizontal, 8).padding(.vertical, 6).contentShape(Rectangle())
+            }.buttonStyle(.plain).help(mode == .project ? group.chats[0].project : group.title)
+            if open {
+                let limit = groupLimits[group.id] ?? 10
+                ForEach(group.chats.prefix(limit)) { row($0) }
+                if group.chats.count > limit { more(group.chats.count - limit) { groupLimits[group.id] = limit + 10 } }
+            }
+        }
+        if groups.count > groupCount { more(groups.count - groupCount) { groupCount += 10 } }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                if launcher { Text("Recent chats").font(.system(size: 20, weight: .semibold)) }
+                else {
+                    Menu {
+                        ForEach(ListMode.allCases, id: \.self) { option in
+                            Button { savedMode = option.rawValue } label: {
+                                if mode == option { Label(option.rawValue, systemImage: "checkmark") }
+                                else { Text(option.rawValue) }
+                            }
+                        }
+                        Divider()
+                        Menu("Appearance") {
+                            ForEach(ShelfTheme.allCases, id: \.self) { choice in
+                                Button { theme = choice } label: {
+                                    if theme == choice { Label(choice.rawValue, systemImage: "checkmark") }
+                                    else { Text(choice.rawValue) }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(mode.rawValue).font(.system(size: 17, weight: .semibold))
+                            Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Change list view")
+                }
+                Spacer()
+                if !launcher {
+                    Button(action: openLauncher) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "rectangle.on.rectangle")
+                            if let hotkey { Text(hotkey).font(.system(size: 10, weight: .medium)) }
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(.secondary.opacity(0.25)))
+                    }
+                    .buttonStyle(.plain).accessibilityLabel("Open chat launcher")
+                    .help("Open chat launcher" + (hotkey.map { " (" + $0 + ")" } ?? ""))
+                }
+            }
+            .padding(.horizontal, 16).padding(.top, launcher ? 16 : 10).padding(.bottom, 10)
+
+            if !store.notice.isEmpty || !store.feedback.isEmpty {
+                Text([store.notice, store.feedback].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16).padding(.bottom, 8)
+            }
+            if store.rows.isEmpty && store.notice.isEmpty {
+                Text("No recent chats").foregroundStyle(.secondary).padding()
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 1) {
+                        if mode == .recents {
+                            let lastWorking = store.rows.prefix(while: { $0.isWorking }).last?.id
+                            ForEach(store.rows) { chat in
+                                row(chat)
+                                if contrast && chat.id == lastWorking && chat.id != store.rows.last?.id {
+                                    Divider().padding(.horizontal, 8).padding(.vertical, theme == .soft ? 7 : 4)
+                                }
+                            }
+                        } else { grouped() }
+                    }.padding(.horizontal, 7).padding(.bottom, 8)
+                }
+                .onChange(of: selection.id) { _, id in
+                    if launcher, let id { proxy.scrollTo(id) }
+                }
+            }
+            .onChange(of: savedMode) { _, _ in
+                expanded.removeAll(); groupLimits.removeAll(); groupCount = 10
+                workingLimit = 10
+            }
+            if launcher {
+                Divider()
+                HStack(spacing: 16) {
+                    Text("↑ ↓  Navigate"); Text("↵  Open"); Spacer(); Text("esc  Close")
+                }.font(.caption).foregroundStyle(.secondary)
+                 .padding(.horizontal, 17).padding(.vertical, 9)
+            }
+        }
+        .foregroundStyle(contrast ? theme.palette.title : Color.primary)
+        .background {
+            if contrast {
+                LinearGradient(colors: [theme.palette.background, theme.palette.backgroundEnd],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+        }
+        .environment(\.colorScheme, theme.colorScheme ?? inheritedScheme)
+        .preferredColorScheme(theme.colorScheme)
+    }
+}
+
+final class LauncherPanel: NSPanel {
+    var handleKey: ((UInt16) -> Bool)?
+    override var canBecomeKey: Bool { true }
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown,
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           handleKey?(event.keyCode) == true { return }
+        super.sendEvent(event)
+    }
+}
+
+@MainActor final class ShelfDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let store = Inbox()
+    let selection = LauncherSelection()
+    let shelfPage = LauncherSelection()
+    var panel: NSPanel!
+    var launcher: LauncherPanel!
+    var item: NSStatusItem!
+    var hotKey: EventHotKeyRef?
+    var handler: EventHandlerRef?
+    var hotkeyLabel: String?
+    var previousApp: NSRunningApplication?
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        registerLauncherShortcut()
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 314, height: 646),
+                        styleMask: [.titled, .closable, .resizable, .utilityWindow],
+                        backing: .buffered, defer: false)
+        panel.title = "Chat Shelf"; panel.level = .floating; panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.minSize = NSSize(width: 224, height: 220)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.contentView = NSHostingView(rootView: listView(launcher: false))
+        if !panel.setFrameUsingName("ChatShelfPanel"), let screen = NSScreen.main {
+            panel.setFrameTopLeftPoint(NSPoint(x: screen.visibleFrame.maxX - panel.frame.width - 8, y: screen.visibleFrame.maxY - 12))
+        }
+        panel.setFrameAutosaveName("ChatShelfPanel")
+
+        launcher = LauncherPanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 412),
+                                 styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        launcher.title = "Chat launcher"; launcher.titleVisibility = .hidden
+        launcher.titlebarAppearsTransparent = true; launcher.isMovableByWindowBackground = true
+        launcher.level = .modalPanel; launcher.isReleasedWhenClosed = false
+        launcher.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        launcher.delegate = self
+        launcher.handleKey = { [weak self] key in self?.launcherKey(key) ?? false }
+
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = NSImage(systemSymbolName: "text.bubble", accessibilityDescription: "Chat Shelf")
+        let menu = NSMenu()
+        for (name, action) in [("Open chat launcher" + (hotkeyLabel.map { "   " + $0 } ?? ""), #selector(toggleLauncher)),
+                               ("Show Chat Shelf", #selector(reveal))] {
+            menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Chat Shelf", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        item.menu = menu
+        reveal()
+        store.start()
+    }
+
+    func listView(launcher: Bool) -> RecentChats {
+        RecentChats(store: store, selection: launcher ? selection : shelfPage, launcher: launcher, hotkey: hotkeyLabel,
+                    openLauncher: { [weak self] in self?.toggleLauncher() },
+                    choose: { [weak self] chat in
+                        guard let self else { return }
+                        if launcher { self.launcher.orderOut(nil) }
+                        self.store.select(chat)
+                    })
+    }
+
+    func registerLauncherShortcut() {
+        var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let result = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
+            guard let event, let context else { return OSStatus(eventNotHandledErr) }
+            var id = EventHotKeyID()
+            let error = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                          nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+            guard error == noErr, id.signature == 0x53484C46, id.id == 1 else { return OSStatus(eventNotHandledErr) }
+            let delegate = Unmanaged<ShelfDelegate>.fromOpaque(context).takeUnretainedValue()
+            MainActor.assumeIsolated { delegate.toggleLauncher() }
+            return noErr
+        }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        guard result == noErr else { return }
+        for (modifiers, label) in [(controlKey | optionKey, "⌃⌥Space"), (controlKey | optionKey | cmdKey, "⌃⌥⌘Space")] {
+            let result = RegisterEventHotKey(UInt32(kVK_Space), UInt32(modifiers), EventHotKeyID(signature: 0x53484C46, id: 1),
+                                             GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &hotKey)
+            if result == noErr { hotkeyLabel = label; break }
+        }
+    }
+
+    func launcherKey(_ key: UInt16) -> Bool {
+        switch Int(key) {
+        case kVK_DownArrow: selection.step(1, in: store.rows)
+        case kVK_UpArrow: selection.step(-1, in: store.rows)
+        case kVK_Return, kVK_ANSI_KeypadEnter:
+            guard let chat = store.rows.first(where: { $0.id == selection.id }) ?? store.rows.first else { return true }
+            launcher.orderOut(nil); store.select(chat)
+        case kVK_Escape: dismissLauncher()
+        default: return false
+        }
+        return true
+    }
+
+    @objc func toggleLauncher() {
+        if launcher.isVisible && launcher.isKeyWindow { dismissLauncher(); return }
+        previousApp = NSWorkspace.shared.frontmostApplication
+        selection.reset(store.rows)
+        launcher.contentView = NSHostingView(rootView: listView(launcher: true).ignoresSafeArea(.container, edges: .top))
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
+        if let area = screen?.visibleFrame {
+            launcher.setFrameOrigin(NSPoint(x: area.midX - launcher.frame.width / 2, y: area.midY - launcher.frame.height / 2))
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        launcher.makeKeyAndOrderFront(nil)
+    }
+
+    func dismissLauncher() {
+        launcher.orderOut(nil)
+        if let previousApp, previousApp.bundleIdentifier != Bundle.main.bundleIdentifier {
+            NSApp.yieldActivation(to: previousApp); previousApp.activate(options: [])
+        }
+        previousApp = nil
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if notification.object as? NSWindow === launcher { launcher.orderOut(nil) }
+    }
+
+    @objc func reveal() { panel.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool { reveal(); return true }
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.last, url.scheme == "chatshelf" else { return }
+        if url.host == "launcher" { toggleLauncher(); return }
+        if url.host == "open", let chat = store.rows.first(where: { $0.key == url.lastPathComponent }) { store.select(chat) }
+    }
+    func applicationWillTerminate(_ n: Notification) {
+        if let hotKey { UnregisterEventHotKey(hotKey) }
+        if let handler { RemoveEventHandler(handler) }
+        if let process = store.process, process.isRunning { process.terminate() }
+    }
+}
