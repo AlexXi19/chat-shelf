@@ -13,7 +13,7 @@ ditto -x -k "$stage/$archive" "$stage/verify"
 copy="$stage/verify/Chat Shelf.app"
 codesign --verify --deep --strict "$copy"
 for executable in "$copy/Contents/MacOS/ChatShelf" "$copy/Contents/Resources/ClaudeReceipts"; do
-    lipo -verify_arch arm64 x86_64 "$executable"
+    lipo "$executable" -verify_arch arm64 x86_64
 done
 (cd "$stage" && shasum -a 256 "$archive" > "$archive.sha256")
 mv "$stage/$archive" "$stage/$archive.sha256" build/
