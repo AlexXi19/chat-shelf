@@ -19,6 +19,7 @@ class FeedTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
+        self.addCleanup(feed.codex.close)
         for context in (patch.object(feed, 'HOME', self.home),
                         patch.object(Path, 'home', return_value=self.home),
                         patch.object(feed, 'cached_remote', None),
@@ -74,6 +75,7 @@ class FeedTests(unittest.TestCase):
             'message': {'content': [{'type': 'tool_use', 'name': 'AskUserQuestion',
                                      'input': {'questions': [{'question': 'Which file?'}]}}]}
         }) + '\n')
+        (self.home / 'Library/Application Support/Claude/Local Storage/leveldb').mkdir(parents=True)
         with patch.object(feed.subprocess, 'check_output', return_value=b'["test"]'):
             row, = feed.frame()['rows']
         self.assertEqual((row['time'], row['requestText'], row['status']), (2, 'Which file?', 'Needs input'))
@@ -108,6 +110,7 @@ class FeedTests(unittest.TestCase):
         state = sqlite3.connect(folder / 'state_5.sqlite')
         self.addCleanup(state.close)
         state.executescript("""
+            pragma journal_mode=wal;
             create table threads(id, name, title, cwd, created_at, project_id, archived, thread_source, source);
             create table projects(id, name);
             create table thread_read_receipts(thread_id, first_unread_turn);
@@ -118,6 +121,7 @@ class FeedTests(unittest.TestCase):
         history = sqlite3.connect(folder / 'thread_history_1.sqlite')
         self.addCleanup(history.close)
         history.executescript("""
+            pragma journal_mode=wal;
             create table thread_turns(thread_id,turn_id,completed_at,started_at,status,rollout_ordinal);
             create table thread_items(thread_id,turn_id,item_type,item_json,rollout_ordinal);
             insert into thread_turns values('thread','turn',120,110,'completed',1);
@@ -126,3 +130,57 @@ class FeedTests(unittest.TestCase):
         row, = feed.frame()['rows']
         self.assertEqual((row['time'], row['status'], row['unread'], row['preview']),
                          (120, 'Turn complete', True, 'Example reply'))
+
+        with patch.object(feed, 'read_codex_rows', wraps=feed.read_codex_rows) as query:
+            self.assertEqual(feed.codex(), [row])
+            query.assert_not_called()
+            state.execute("update thread_read_receipts set first_unread_turn=''")
+            state.commit()
+            self.assertFalse(feed.codex()[0]['unread'])
+            started = feed.time.time()
+            history.execute("update thread_turns set status='inProgress', started_at=?, completed_at=null",
+                            (started,))
+            history.commit()
+            self.assertEqual(feed.codex()[0]['status'], 'Working')
+            with patch.object(feed.time, 'time', return_value=started + 86401):
+                self.assertEqual(feed.codex()[0]['status'], 'Last known working')
+            self.assertEqual(query.call_count, 3)
+
+        # Replacing the database at the same path must drop the connection to the old inode.
+        replacement = folder/'replacement.sqlite'
+        with sqlite3.connect(replacement) as db:
+            state.backup(db)
+            db.execute("update threads set title='Replacement'")
+        db.close()
+        state.execute('pragma wal_checkpoint(truncate)').fetchall()
+        state.close()
+        replacement.replace(folder/'state_5.sqlite')
+        self.assertEqual(feed.codex()[0]['title'], 'Replacement')
+
+    def test_receipts_follow_log_writes_compaction_and_recovery(self):
+        folder = self.home/'Library/Application Support/Claude/Local Storage/leveldb'
+        folder.mkdir(parents=True)
+        journal = folder/'000003.log'
+        journal.write_bytes(b'a')
+        read = feed.ClaudeReceipts()
+        with patch.object(feed.subprocess, 'check_output',
+                          side_effect=[b'["a"]', b'[]', OSError(), b'["b"]']) as helper:
+            self.assertEqual(read(), {'a'})
+            self.assertEqual(read(), {'a'})
+            helper.assert_called_once()
+            journal.write_bytes(b'ab')
+            self.assertEqual(read(), set())
+            journal.rename(folder/'000004.ldb')
+            self.assertEqual(read(), set())
+            self.assertEqual(read(), {'b'})
+            self.assertEqual(helper.call_count, 4)
+
+    def test_stream_skips_duplicates_and_delivers_empty_list_and_notices(self):
+        empty = {'rows': [], 'notice': ''}
+        working = {'rows': [{'status': 'Working'}], 'notice': ''}
+        offline = {'rows': [], 'notice': 'offline'}
+        with patch.object(feed, 'frame', side_effect=[empty, empty, working, working, offline, empty]), \
+                patch.object(feed.time, 'sleep'):
+            snapshots = feed.snapshots()
+            self.assertEqual([json.loads(next(snapshots)) for _ in range(4)],
+                             [empty, working, offline, empty])

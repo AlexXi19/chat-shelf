@@ -153,16 +153,23 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
         p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
         process = p
         do { try p.run() } catch { notice = error.localizedDescription; return }
-        Task {
-            do { for try await line in pipe.fileHandleForReading.bytes.lines {
-                guard let snap = try? JSONDecoder().decode(Snapshot.self, from: Data(line.utf8)) else {
-                    notice = "Could not read this refresh."
-                    continue
+        Task.detached(priority: .utility) { [self] in
+            let decoder = JSONDecoder()
+            do {
+                for try await line in pipe.fileHandleForReading.bytes.lines {
+                    guard let snapshot = try? decoder.decode(Snapshot.self, from: Data(line.utf8)) else {
+                        await MainActor.run { self.notice = "Could not read this refresh." }
+                        continue
+                    }
+                    await MainActor.run {
+                        self.update(snapshot.rows)
+                        if self.notice != snapshot.notice { self.notice = snapshot.notice }
+                    }
                 }
-                update(snap.rows)
-                if notice != snap.notice { notice = snap.notice }
-            }; notice = "Refresh stopped. Reopen Chat Shelf to reconnect." }
-            catch { notice = "Could not refresh chat data." }
+                await MainActor.run { self.notice = "Refresh stopped. Reopen Chat Shelf to reconnect." }
+            } catch {
+                await MainActor.run { self.notice = "Could not refresh chat data." }
+            }
         }
     }
     func select(_ chat: Chat) {

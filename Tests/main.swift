@@ -13,7 +13,14 @@ MainActor.assumeIsolated {
     inbox.update(fixture.rows, now: 300)
     precondition(inbox.rows.map(\.key) == ["run", "child", "read"])
     precondition(inbox.rows[1].attention != nil && inbox.rows[1].displayTitle == "Example (fork)")
+    let selection = LauncherSelection()
+    selection.reset(inbox.rows)
+    selection.step(1, in: inbox.rows)
+    let selectedID = selection.id
     inbox.update(fixture.rows, now: 421)
+    precondition(selectedID == inbox.rows[1].id)
+    selection.step(-1, in: inbox.rows)
+    precondition(selection.id == inbox.rows[0].id)
     precondition(workingTime(inbox.rows[0], at: Date(timeIntervalSince1970: 421)) == "Working · 2m+")
     var exact = fixture.rows[1]
     exact.workingSince = 60
