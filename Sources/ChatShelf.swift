@@ -563,6 +563,16 @@ struct ChatGroup: Identifiable {
     }
 }
 
+private struct LayoutActionStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 11, weight: .medium))
+            .frame(minWidth: 32, minHeight: 21)
+            .background(RoundedRectangle(cornerRadius: 4).fill(.primary.opacity(configuration.isPressed ? 0.15 : 0.065)))
+            .contentShape(Rectangle())
+    }
+}
+
 struct RecentChats: View {
     @ObservedObject var store: Inbox
     @ObservedObject var selection: LauncherSelection
@@ -637,7 +647,7 @@ struct RecentChats: View {
 
     private func shelf(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: compact ? 4 : 8) {
                 if launcher { Text("Recent chats").font(.system(size: 20, weight: .semibold)) }
                 else {
                     Menu {
@@ -677,12 +687,16 @@ struct RecentChats: View {
                 }
                 WindowDragRegion().frame(maxWidth: .infinity).frame(height: 22).accessibilityHidden(true)
                 if !launcher {
-                    Button(action: store.hasSavedLayout ? loadLayout : saveLayout) {
-                        Image(systemName: "rectangle.split.2x1").frame(width: 22, height: 20)
+                    HStack(spacing: 2) {
+                        Button("Save", action: saveLayout)
+                            .accessibilityLabel("Save Layout").help("Save current window layout")
+                        Button("Load", action: loadLayout)
+                            .accessibilityLabel("Load Layout").help("Load saved window layout")
+                            .disabled(!store.hasSavedLayout)
+                            .opacity(store.hasSavedLayout ? 1 : 0.4)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(store.hasSavedLayout ? "Load Layout" : "Save Layout")
-                    .help(store.hasSavedLayout ? "Load Layout" : "Save Layout")
+                    .buttonStyle(LayoutActionStyle())
+                    .fixedSize()
                     Button(action: openLauncher) {
                         HStack(spacing: 4) {
                             Image(systemName: "rectangle.on.rectangle")
@@ -696,7 +710,7 @@ struct RecentChats: View {
                     .help("Open chat launcher" + (hotkey.map { " (" + $0 + ")" } ?? ""))
                 }
             }
-            .padding(.horizontal, 14).padding(.top, launcher ? 14 : 10).padding(.bottom, 8)
+            .padding(.horizontal, compact ? 9 : 14).padding(.top, launcher ? 14 : 10).padding(.bottom, 8)
 
             if !store.notice.isEmpty {
                 Text(store.notice)
