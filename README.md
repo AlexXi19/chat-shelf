@@ -2,6 +2,8 @@
 
 Chat Shelf is a small, floating macOS sidebar for conversations in Codex, Claude Code in Claude Desktop, and Antigravity. It puts working chats first and shows the latest activity, unread marks, and requests for input when the source app exposes them. Select a row to open the conversation and focus its composer. The pointer stays where you left it.
 
+<img src="docs/images/shelf.png" width="365" alt="Chat Shelf with two working chats, an unread reply, and recent conversations from three apps.">
+
 ## Install on macOS
 
 [Download Chat Shelf for Mac](https://github.com/AlexXi19/chat-shelf/releases/latest). Choose the universal ZIP for Apple silicon or Intel, unzip it, and move **Chat Shelf.app** to Applications. Requires macOS 14 or later and the Python 3 supplied by Xcode or Apple’s Command Line Tools. If you need the command line tools, run `xcode-select --install`.
@@ -34,6 +36,11 @@ For regular use, quit Chat Shelf, move the built app into Applications, and laun
 - **Find a chat** by typing its title, app, or project in the launcher. Use ↑ or ↓ to select, Return to open, and Escape to dismiss.
 - **Start a chat** with `/new` or type `@` to autocomplete an app. Press Tab to choose a project, then Return to open the native composer for typing or pasting an image. App and workspace choices are ordered by their latest chat activity or selection in Chat Shelf. The shelf remembers selections across restarts and tracks each SSH workspace separately from its local copy. Results show the machine beside each project. Type `@local` or `@remote` to narrow the list. For example, `@codex @remote @demo` finds a project saved in Codex’s SSH connections, even before it has a chat. For SSH, Chat Shelf opens a new Codex composer and uses its location and project controls through macOS Accessibility. `@agy @local @demo` selects a local Antigravity project. Remote Antigravity launch uses the project sidebar in the corresponding open SSH workspace.
 - A working timer uses the source's start time when available. A trailing **+** means Chat Shelf first observed the chat working that long ago. Other rows show the time of the last recorded activity. Hover over a row for more detail.
+
+The launcher shows the machine and path for each matching workspace.
+
+<img src="docs/images/launcher.png" width="520" alt="The Codex launcher lists the storefront workspace on this Mac and on an SSH host, with keyboard controls below.">
+
 
 ## Data and compatibility
 
