@@ -1009,6 +1009,7 @@ struct LaunchProject: Identifiable, Hashable {
     @Published private(set) var active = false
     lazy var field: NSTextField = {
         let field = NSTextField()
+        (field.cell as? NSTextFieldCell)?.allowedInputSourceLocales = ["en"]
         field.placeholderString = "Search chats or type @ for a new chat"
         field.setAccessibilityLabel("Search chats")
         field.font = .systemFont(ofSize: 16)
