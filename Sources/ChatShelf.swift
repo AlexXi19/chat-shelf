@@ -789,8 +789,8 @@ enum NewChatApp: String, CaseIterable, Identifiable {
     }
 }
 
-enum ProjectMachine: String, CaseIterable {
-    case all = "All machines", local = "This Mac", remote = "SSH"
+enum ProjectMachine {
+    case all, local, remote
     var mention: String {
         switch self {
         case .all: return ""
@@ -911,13 +911,6 @@ struct LaunchProject: Identifiable, Hashable {
 
     func pickProject(_ app: NewChatApp) {
         replaceQuery((usesMentions ? app.mention : "/new " + app.rawValue.lowercased()) + " @")
-    }
-
-    func setMachine(_ machine: ProjectMachine) {
-        guard let command = projectCommand else { return }
-        let prefix = usesMentions ? command.app.mention : "/new " + command.app.rawValue.lowercased()
-        let scope = machine == .all ? "" : " " + machine.mention
-        replaceQuery(prefix + scope + " @" + command.filter)
     }
 
     func completeProject(_ project: LaunchProject) {
@@ -1349,19 +1342,7 @@ struct RecentChats: View {
                     .padding(.horizontal, 16).padding(.bottom, 8)
             }
             if launcher, let projects = selection.projectChoices {
-                if let command = selection.projectCommand {
-                    Picker("Machine", selection: Binding(get: { command.machine }, set: selection.setMachine)) {
-                        ForEach(ProjectMachine.allCases, id: \.self) { machine in
-                            Text(machine.rawValue).tag(machine)
-                        }
-                    }
-                    .pickerStyle(.segmented).labelsHidden().accessibilityLabel("Project machine")
-                    .padding(.horizontal, 16).padding(.bottom, 5)
-                    if projects.isEmpty {
-                        Text("No matching projects on this machine.")
-                            .foregroundStyle(.secondary).padding()
-                    }
-                }
+                if projects.isEmpty { Text("No matching projects").foregroundStyle(.secondary).padding() }
             } else if launcher, let choices = selection.newChatChoices {
                 if choices.isEmpty { Text("No matching apps").foregroundStyle(.secondary).padding() }
             } else if launcher && !selection.query.isEmpty && selection.results.isEmpty {

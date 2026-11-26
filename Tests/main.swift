@@ -128,7 +128,7 @@ MainActor.assumeIsolated {
     search.updateSource([ag], catalog: catalog)
     search.search("@agy @demo")
     precondition(search.projectChoices?.count == 2)
-    search.setMachine(.local)
+    search.search("@agy @local @demo")
     let localProject = search.projectChoices!.first!
     precondition(search.query == "@agy @local @demo" && search.projectChoices?.count == 1)
     precondition(localProject.host == nil && localProject.composerURL!.absoluteString.contains("project="))
@@ -139,7 +139,7 @@ MainActor.assumeIsolated {
     precondition(search.projectChoices?.first?.composerURL == nil)
     search.updateSource([], catalog: [catalog[0]])
     precondition(search.projectChoices == [] && search.id == nil)
-    search.setMachine(.all)
+    search.search("@agy @demo")
     precondition(search.projectChoices?.first?.id == localProject.id)
     search.updateSource([ag])
     let remoteCode = SavedProject(key: "remote-id", name: "demo", host: "build-box", source: "Codex", path: "/srv/Dev + CI")
