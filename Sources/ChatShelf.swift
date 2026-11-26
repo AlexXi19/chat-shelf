@@ -620,9 +620,10 @@ struct ChatRow: View {
     let selected: Bool
     let showsDetail: Bool
     var shortcutSlot: Int? = nil
-    var launcherRow = false
+    var launcherSlot: Int? = nil
     private var shortcutHint: String? {
-        shortcutSlot.map { (launcherRow ? "Control " : "Command Shift ") + String($0) }
+        let hints = [shortcutSlot.map { "Command Shift " + String($0) }, launcherSlot.map { "Control " + String($0) }].compactMap { $0 }
+        return hints.isEmpty ? nil : hints.joined(separator: " or ")
     }
     let compact: Bool
     let theme: ShelfTheme
@@ -673,7 +674,11 @@ struct ChatRow: View {
 
     @ViewBuilder private func badges(stamp: String, state: String) -> some View {
         if let shortcutSlot {
-            ShortcutKeycap(label: (launcherRow ? "⌃" : "⌘⇧") + String(shortcutSlot))
+            ShortcutKeycap(label: "⌘⇧" + String(shortcutSlot))
+                .foregroundStyle(contrast ? colors.secondary : Color.secondary)
+        }
+        if let launcherSlot {
+            ShortcutKeycap(label: "⌃" + String(launcherSlot))
                 .foregroundStyle(contrast ? colors.secondary : Color.secondary)
         }
         if chat.attention != nil {
@@ -997,7 +1002,7 @@ struct LaunchProject: Identifiable, Hashable {
     private var catalog: [SavedProject] = []
     private var index: [(title: String, text: String)]?
     private var dirty = true
-    private var active = false
+    @Published private(set) var active = false
     lazy var field: NSTextField = {
         let field = NSTextField()
         field.placeholderString = "Search chats or type @ for a new chat"
@@ -1259,7 +1264,9 @@ struct RecentChats: View {
 
     private func row(_ chat: Chat, compact: Bool) -> some View {
         ChatRow(chat: chat, selected: launcher ? selection.id == chat.id : store.selected == chat.id,
-                showsDetail: store.detailedIDs.contains(chat.id), shortcutSlot: launcher ? selection.slot(for: chat.id) : store.shortcutSlot(for: chat), launcherRow: launcher, compact: compact, theme: theme, action: { choose(chat) })
+                showsDetail: store.detailedIDs.contains(chat.id), shortcutSlot: store.shortcutSlot(for: chat),
+                launcherSlot: selection.active ? selection.slot(for: chat.id) : nil,
+                compact: compact, theme: theme, action: { choose(chat) })
     }
 
     private func more(_ remaining: Int, action: @escaping () -> Void) -> some View {
@@ -1537,6 +1544,7 @@ struct RecentChats: View {
                 Divider()
                 HStack(spacing: 16) {
                     Text("↑ ↓  Navigate")
+                    Text("⌃1–9  Choose")
                     Text(selection.usesMentions && selection.projectChoices == nil ? "↵  Choose app" : "↵  Open")
                     if let project = selection.projectChoices?.first(where: { $0.id == selection.id }) {
                         Button("⇥  Complete") { selection.completeProject(project) }.buttonStyle(.plain)
@@ -1827,7 +1835,6 @@ final class LauncherPanel: NSPanel {
     private var edgeItem: NSMenuItem?
     let selection = LauncherSelection()
     private var launcherFeed: AnyCancellable?
-    let shelfPage = LauncherSelection()
     var panel: NSPanel!
     var launcher: LauncherPanel!
     var item: NSStatusItem!
@@ -1940,7 +1947,7 @@ final class LauncherPanel: NSPanel {
     }
 
     func listView(launcher: Bool) -> RecentChats {
-        RecentChats(store: store, selection: launcher ? selection : shelfPage, launcher: launcher,
+        RecentChats(store: store, selection: selection, launcher: launcher,
                     openLauncher: { [weak self] in self?.toggleLauncher() },
                     editShortcut: { [weak self] in self?.setLauncherShortcut() },
                     setRecentShortcut: { [weak self] shortcut, enabled in self?.setRecentShortcut(shortcut, enabled: enabled) },
