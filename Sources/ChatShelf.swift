@@ -42,6 +42,14 @@ struct Chat: Decodable, Identifiable, Hashable {
         if a.isWorking != b.isWorking { return a.isWorking }
         return a.time == b.time ? a.id < b.id : a.time > b.time
     }
+    var threadDetail: String {
+        if attention != nil, let request = requestText, !request.isEmpty { return request }
+        if let preview = preview?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preview.isEmpty, preview.caseInsensitiveCompare(title) != .orderedSame { return preview }
+        if let attention { return attention }
+        let folder = (project as NSString).lastPathComponent
+        return folder.isEmpty || folder == app || folder == "Recents" ? app : app + " · " + folder
+    }
     var id: String { app + ":" + (host ?? "") + ":" + key }
     var bundle: String { app == "Codex" ? "com.openai.codex" : app == "Claude Code" ? "com.anthropic.claudefordesktop" : "com.google.antigravity" }
 
@@ -128,6 +136,7 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
     @Published var selected = ""
     var process: Process?
     var opening: Task<Void,Never>?
+    private(set) var detailedIDs = Set<String>()
     private var firstSeen: [String: Double] = [:]
     func update(_ incoming: [Chat], now: Double = Date().timeIntervalSince1970) {
         var observed: [String: Double] = [:]
@@ -144,7 +153,10 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
             return chat
         }.sorted(by: Chat.ordered)
         firstSeen = observed
-        if rows != sorted { rows = sorted }
+        if rows != sorted {
+            detailedIDs = Set(sorted.prefix(10).map(\.id))
+            rows = sorted
+        }
     }
     func start() {
         guard let script = Bundle.main.url(forResource:"feed",withExtension:"py") else { return }
@@ -174,7 +186,7 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
     }
     func select(_ chat: Chat) {
         opening?.cancel()
-        selected = chat.id; feedback = ""
+        if selected != chat.id { selected = chat.id }
         opening = Task { await open(chat) }
     }
     func pause(_ ms:Int) async { try? await Task.sleep(nanoseconds:UInt64(ms)*1_000_000) }
@@ -195,15 +207,16 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
             else { app=try await NSWorkspace.shared.openApplication(at:target,configuration:config) }
             guard !Task.isCancelled else { return }
             if !AXIsProcessTrusted() {
-                let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary
-                _ = AXIsProcessTrustedWithOptions(options)
-                feedback = "Enable Chat Shelf in Accessibility, then click the chat again."
+                feedback = chat.app == "Antigravity"
+                    ? "To select this Antigravity chat, enable Chat Shelf in Accessibility."
+                    : "Chat opened. Keyboard focus needs Accessibility access."
                 return
             }
             await pause(350)
-            guard !Task.isCancelled, let win=targetWindow(app,chat) else { feedback="Open the source workspace, then click again.";return }
-            AXUIElementPerformAction(win,kAXRaiseAction as CFString)
+            guard !Task.isCancelled else { return }
+            guard let win=targetWindow(app,chat) else { feedback="Open the source workspace, then click again.";return }
             if chat.app=="Antigravity" {
+                AXUIElementPerformAction(win,kAXRaiseAction as CFString)
                 let web = find(win,limit:40) { _,r in r == "AXWebArea" }
                 if !idInURL(web.map {string($0,"AXURL")} ?? "",chat.key) {
                     let scope = find(win,limit:100) { e,_ in string(e,"AXDescription")=="Sidebar" || string(e,"AXTitle")=="Sidebar" }
@@ -212,11 +225,13 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
                         if let toggle = find(win, limit: 170, { e,r in r == "AXButton" && (string(e,"AXDescription")=="Search Conversations" || string(e,"AXTitle")=="Search Conversations") }) {
                             AXUIElementPerformAction(toggle,kAXPressAction as CFString)
                             await pause(200)
+                            guard !Task.isCancelled else { return }
                             if let input = find(win, limit: 700, { e,r in
                                 ["AXTextField","AXComboBox"].contains(r) && ["AXTitle","AXDescription","AXPlaceholderValue"].map{string(e,$0)}.joined().lowercased().contains("search")
                             }) {
                                 AXUIElementSetAttributeValue(input,kAXValueAttribute as CFString,chat.title as CFString)
                                 await pause(400)
+                                guard !Task.isCancelled else { return }
                                 link = linkFor(win,chat)
                             }
                         }
@@ -230,7 +245,11 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
                 await pause(180)
                 guard !Task.isCancelled else { return }
                 let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                if front != chat.bundle { if front == Bundle.main.bundleIdentifier { app.activate(options:[]) } else { feedback = "Focus moved to another app."; return } }
+                if front != chat.bundle {
+                    if front == Bundle.main.bundleIdentifier { continue }
+                    feedback = "Focus moved to another app."
+                    return
+                }
                 guard let w = targetWindow(app,chat) else {continue}
                 let web = find(w,limit:110, { e,r in
                     guard r=="AXWebArea" else {return false}
@@ -243,7 +262,7 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
                 if focusEditor(box,app:app) { feedback=""; UserDefaults.standard.set(chat.id, forKey:"lastFocusedChat"); return }
             }
             feedback="Chat opened. Click its message box to type."
-        } catch { feedback=error.localizedDescription }
+        } catch { if !Task.isCancelled { feedback = error.localizedDescription } }
     }
 }
 @MainActor
@@ -316,7 +335,7 @@ enum ShelfTheme: String, CaseIterable {
     var palette: ShelfColors {
         switch self {
         case .light: return ShelfColors(0xFAFAF8, 0xFAFAF8, 0x232527, 0x55595D, 0x00746B, 0x357FE9, 0xFFFFFF, 0xFFFFFF, 0xCDD5D1)
-        case .soft: return ShelfColors(0x343641, 0x282A33, 0xF5F3F6, 0xC1C2CB, 0x8AE1CD, 0x8DB9FF, 0x464F66, 0x404455, 0x626A7C)
+        case .soft: return ShelfColors(0x202123, 0x1C1D1F, 0xF2F1EF, 0xAEAEB2, 0x83D5C4, 0x79AFFF, 0x323438, 0x323438, 0x47494E)
         case .crisp: return ShelfColors(0x1D1F20, 0x1D1F20, 0xF2F2F1, 0xB1B2B2, 0x95D8CA, 0x86B8FF, 0x303437, 0x303437, 0xAECEFF)
         case .agent, .system: return ShelfColors(0x202124, 0x202124, 0xF0F3F6, 0xB7C0CA, 0x86DDD1, 0x71ADFF, 0x303844, 0x303844, 0xA9B9C9)
         }
@@ -362,9 +381,14 @@ struct WorkingSignal: View {
     }
 }
 
+private struct ShelfRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
 struct ChatRow: View {
     let chat: Chat
     let selected: Bool
+    let showsDetail: Bool
     let theme: ShelfTheme
     private var contrast: Bool { theme != .system }
     private var colors: ShelfColors { theme.palette }
@@ -403,9 +427,10 @@ struct ChatRow: View {
     }
 
     @ViewBuilder private var previewLine: some View {
-        if let detail, !contrast || chat.isWorking || chat.unread == true || selected {
-            Text((chat.previewKind == "Last turn summary" ? "Last turn · " : "") + detail)
-                .font(.system(size: 11)).foregroundStyle(contrast ? colors.secondary : Color.secondary)
+        if showsDetail {
+            Text(chat.threadDetail)
+                .font(.system(size: 11.5))
+                .foregroundStyle(contrast ? colors.secondary : Color.secondary)
                 .lineLimit(1).truncationMode(.tail)
         }
     }
@@ -478,7 +503,7 @@ struct ChatRow: View {
                     }
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ShelfRowButtonStyle())
             .onHover { hovered = $0 }
             .help(tooltip)
             .accessibilityLabel(description)
@@ -543,7 +568,7 @@ struct RecentChats: View {
 
     private func row(_ chat: Chat) -> some View {
         ChatRow(chat: chat, selected: launcher ? selection.id == chat.id : store.selected == chat.id,
-                theme: theme, action: { choose(chat) }).id(chat.id)
+                showsDetail: store.detailedIDs.contains(chat.id), theme: theme, action: { choose(chat) })
     }
 
     private func more(_ remaining: Int, action: @escaping () -> Void) -> some View {
@@ -613,7 +638,7 @@ struct RecentChats: View {
                         }
                     }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Change list view")
                 }
-                Spacer()
+                WindowDragRegion().frame(maxWidth: .infinity).frame(height: 22).accessibilityHidden(true)
                 if !launcher {
                     Button(action: openLauncher) {
                         HStack(spacing: 4) {
@@ -628,10 +653,10 @@ struct RecentChats: View {
                     .help("Open chat launcher" + (hotkey.map { " (" + $0 + ")" } ?? ""))
                 }
             }
-            .padding(.horizontal, 16).padding(.top, launcher ? 16 : 10).padding(.bottom, 10)
+            .padding(.horizontal, 14).padding(.top, launcher ? 14 : 10).padding(.bottom, 8)
 
-            if !store.notice.isEmpty || !store.feedback.isEmpty {
-                Text([store.notice, store.feedback].filter { !$0.isEmpty }.joined(separator: " · "))
+            if !store.notice.isEmpty {
+                Text(store.notice)
                     .font(.caption).foregroundStyle(.secondary)
                     .padding(.horizontal, 16).padding(.bottom, 8)
             }
@@ -640,19 +665,25 @@ struct RecentChats: View {
             }
 
             ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 1) {
-                        if mode == .recents {
-                            let lastWorking = store.rows.prefix(while: { $0.isWorking }).last?.id
-                            ForEach(store.rows) { chat in
-                                row(chat)
-                                if contrast && chat.id == lastWorking && chat.id != store.rows.last?.id {
-                                    Divider().padding(.horizontal, 8).padding(.vertical, theme == .soft ? 7 : 4)
-                                }
-                            }
-                        } else { grouped() }
-                    }.padding(.horizontal, 7).padding(.bottom, 8)
+                List {
+                    if mode == .recents {
+                        ForEach(store.rows) { chat in
+                            row(chat)
+                        }
+                        .listRowInsets(EdgeInsets(top: 1, leading: 7, bottom: 1, trailing: 7))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                    } else {
+                        grouped()
+                            .listRowInsets(EdgeInsets(top: 1, leading: 7, bottom: 1, trailing: 7))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                    }
                 }
+                .listStyle(.plain)
+                .environment(\.defaultMinListRowHeight, 1)
+                .scrollContentBackground(.hidden)
+                .contentMargins(.vertical, 4, for: .scrollContent)
                 .onChange(of: selection.id) { _, id in
                     if launcher, let id { proxy.scrollTo(id) }
                 }
@@ -660,6 +691,13 @@ struct RecentChats: View {
             .onChange(of: savedMode) { _, _ in
                 expanded.removeAll(); groupLimits.removeAll(); groupCount = 10
                 workingLimit = 10
+            }
+            if !store.feedback.isEmpty {
+                Text(store.feedback)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14).padding(.vertical, 6)
             }
             if launcher {
                 Divider()
@@ -671,14 +709,30 @@ struct RecentChats: View {
         }
         .foregroundStyle(contrast ? theme.palette.title : Color.primary)
         .background {
+            if !contrast { Color(nsColor: .windowBackgroundColor) }
             if contrast {
                 LinearGradient(colors: [theme.palette.background, theme.palette.backgroundEnd],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
             }
         }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
         .environment(\.colorScheme, theme.colorScheme ?? inheritedScheme)
         .preferredColorScheme(theme.colorScheme)
     }
+}
+
+private struct WindowDragRegion: NSViewRepresentable {
+    final class Handle: NSView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+    }
+    func makeNSView(context: Context) -> Handle { Handle() }
+    func updateNSView(_ view: Handle, context: Context) {}
 }
 
 final class LauncherPanel: NSPanel {
@@ -692,13 +746,14 @@ final class LauncherPanel: NSPanel {
     }
 }
 
-@MainActor final class ShelfDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+@MainActor final class ShelfDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let store = Inbox()
     let selection = LauncherSelection()
     let shelfPage = LauncherSelection()
     var panel: NSPanel!
     var launcher: LauncherPanel!
     var item: NSStatusItem!
+    private var accessibilityItem: NSMenuItem?
     var hotKey: EventHotKeyRef?
     var handler: EventHandlerRef?
     var hotkeyLabel: String?
@@ -707,9 +762,13 @@ final class LauncherPanel: NSPanel {
     func applicationDidFinishLaunching(_ n: Notification) {
         registerLauncherShortcut()
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 314, height: 646),
-                        styleMask: [.titled, .closable, .resizable, .utilityWindow],
+                        styleMask: [.nonactivatingPanel, .resizable],
                         backing: .buffered, defer: false)
         panel.title = "Chat Shelf"; panel.level = .floating; panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         panel.minSize = NSSize(width: 224, height: 220)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -720,9 +779,9 @@ final class LauncherPanel: NSPanel {
         panel.setFrameAutosaveName("ChatShelfPanel")
 
         launcher = LauncherPanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 412),
-                                 styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+                                 styleMask: [.borderless], backing: .buffered, defer: false)
         launcher.title = "Chat launcher"; launcher.titleVisibility = .hidden
-        launcher.titlebarAppearsTransparent = true; launcher.isMovableByWindowBackground = true
+        launcher.isOpaque = false; launcher.backgroundColor = .clear; launcher.hasShadow = true
         launcher.level = .modalPanel; launcher.isReleasedWhenClosed = false
         launcher.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         launcher.delegate = self
@@ -732,10 +791,13 @@ final class LauncherPanel: NSPanel {
         item.button?.image = NSImage(systemSymbolName: "text.bubble", accessibilityDescription: "Chat Shelf")
         let menu = NSMenu()
         for (name, action) in [("Open chat launcher" + (hotkeyLabel.map { "   " + $0 } ?? ""), #selector(toggleLauncher)),
-                               ("Show Chat Shelf", #selector(reveal))] {
+                               ("Show Chat Shelf", #selector(reveal)), ("Hide Chat Shelf", #selector(hideShelf))] {
             menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self
         }
         menu.addItem(.separator())
+        menu.delegate = self
+        accessibilityItem = menu.addItem(withTitle: "Accessibility Settings…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+        accessibilityItem?.target = self
         menu.addItem(withTitle: "Quit Chat Shelf", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         item.menu = menu
         reveal()
@@ -810,7 +872,18 @@ final class LauncherPanel: NSPanel {
         if notification.object as? NSWindow === launcher { launcher.orderOut(nil) }
     }
 
-    @objc func reveal() { panel.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+    func menuWillOpen(_ menu: NSMenu) {
+        accessibilityItem?.state = AXIsProcessTrusted() ? .on : .off
+    }
+
+    @objc func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc func reveal() { panel.orderFrontRegardless() }
+    @objc func hideShelf() { panel.orderOut(nil) }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool { reveal(); return true }
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let url = urls.last, url.scheme == "chatshelf" else { return }

@@ -26,6 +26,17 @@ MainActor.assumeIsolated {
     exact.workingSince = 60
     inbox.update([exact], now: 420)
     precondition(workingTime(inbox.rows[0], at: Date(timeIntervalSince1970: 420)) == "Working · 6m")
+    let many: [Chat] = (0..<15).map { (index: Int) -> Chat in
+        Chat(app: "Codex", key: String(index), title: "Chat", project: "/workspace/demo",
+             status: index == 14 ? "Working" : "Idle", host: nil, time: Double(20-index))
+    }
+    inbox.update(many, now: 100)
+    precondition(inbox.detailedIDs == Set(inbox.rows.prefix(10).map(\.id)))
+    precondition(inbox.detailedIDs.contains(many[14].id) && !inbox.detailedIDs.contains(many[9].id))
+    precondition(many[0].threadDetail == "Codex · demo")
+    var withPreview = many[0]
+    withPreview.preview = "Latest reply"
+    precondition(withPreview.threadDetail == "Latest reply")
     precondition(ChatGroup.groups(fixture.rows, mode: .project).count == 3)
 }
 print("Passed Swift list and status checks")

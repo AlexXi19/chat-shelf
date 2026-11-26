@@ -14,7 +14,7 @@ From the repository root, run:
 open "build/Chat Shelf.app"
 ```
 
-For regular use, quit Chat Shelf, move the built app into Applications, and launch it from there. The build uses a local ad-hoc signature. Grant Chat Shelf access in **System Settings → Privacy & Security → Accessibility** when prompted to focus an agent's chat. Moving or rebuilding the app can require granting access again.
+For regular use, quit Chat Shelf, move the built app into Applications, and launch it from there. The build uses a local ad-hoc signature. To focus the composer, choose **Accessibility Settings…** from the Chat Shelf menu bar item and enable the installed app. A checkmark beside that menu item means macOS recognizes the running copy. Moving or rebuilding an ad-hoc signed app can require granting access again. If you have a code-signing identity, set `CODE_SIGN_IDENTITY` when building to sign successive versions with the same identity.
 
 ## Navigation
 

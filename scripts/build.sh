@@ -14,8 +14,9 @@ cp Licenses/*.txt LICENSE "$resources/Licenses/"
 plutil -lint "$app/Contents/Info.plist"
 swiftc -O -target "$(uname -m)-apple-macosx14.0" Sources/*.swift -o "$app/Contents/MacOS/ChatShelf"
 (cd receipts && CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -o "$resources/ClaudeReceipts" .)
-codesign --force --sign - "$resources/ClaudeReceipts"
-codesign --force --sign - "$app"
+identity=${CODE_SIGN_IDENTITY:--}
+codesign --force --sign "$identity" "$resources/ClaudeReceipts"
+codesign --force --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
 # Replace the previous build only after the new bundle passes verification.
 rm -rf "build/Chat Shelf.app"
