@@ -56,7 +56,7 @@ You can use any subset of the apps. An empty first launch shows **No recent chat
 
 ### Plan usage
 
-The sidebar footer shows the percentage used in each app’s most-used quota window. Click an app to see each limit, its reported reset time when available, and the reading date. Readings over an hour old show their age beside the percentage. A dash means there is no available reading for the current window.
+The usage bar below the sidebar controls shows how much quota remains in each app’s most constrained window. The countdown below each meter shows when that window resets. A dash beside the reset icon means the app has not reported a reset time. Click an app to see each limit, its reported reset time when available, and the reading date. Readings over an hour old show their age beside the percentage. A dash means there is no available reading for the current window.
 
 Chat Shelf checks once a minute on this Mac. Codex usage comes from rate-limit events in recent local sessions, Claude usage from Claude Desktop’s saved plan history, and Antigravity usage from the running local app’s quota service. Claude can show an older reading until Desktop records another sample.
 

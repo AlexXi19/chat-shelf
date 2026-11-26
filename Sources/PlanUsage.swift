@@ -4,6 +4,20 @@ struct QuotaWindow: Decodable, Equatable {
     let name: String
     let used: Double
     let reset: Double?
+
+    var remaining: Double { min(100, max(0, 100 - used)) }
+
+    func resetCountdown(at date: Date) -> String? {
+        guard let reset else { return nil }
+        let seconds = reset - date.timeIntervalSince1970
+        guard seconds > 0 else { return nil }
+        if seconds < 60 { return "<1m" }
+        let minutes = Int(seconds / 60)
+        let hours = minutes / 60
+        if hours >= 24 { return hours % 24 == 0 ? "\(hours / 24)d" : "\(hours / 24)d \(hours % 24)h" }
+        if hours > 0 { return minutes % 60 == 0 ? "\(hours)h" : "\(hours)h \(minutes % 60)m" }
+        return "\(minutes)m"
+    }
 }
 
 struct PlanReading: Decodable, Equatable {
@@ -23,16 +37,16 @@ struct PlanReading: Decodable, Equatable {
 }
 
 private struct QuotaTrack: View {
-    let used: Double?
+    let remaining: Double?
     let color: Color
 
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.secondary.opacity(0.19))
-                if let used, used > 0 {
+                if let remaining, remaining > 0 {
                     Capsule().fill(color)
-                        .frame(width: max(1, geometry.size.width * min(used, 100) / 100))
+                        .frame(width: max(1, geometry.size.width * remaining / 100))
                 }
             }
         }.frame(height: 3)
@@ -57,7 +71,8 @@ struct PlanUsageBar: View {
         let quota = reading?.highest(at: now)
         let label = app == .claude ? "Claude" : app.rawValue
         let age = reading?.ageLabel(at: now)
-        let value = quota.map { "\(Int($0.used.rounded()))%" } ?? "—"
+        let value = quota.map { "\(Int($0.remaining.rounded()))%" } ?? "—"
+        let countdown = quota?.resetCountdown(at: now)
         return Button { expanded = app } label: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(label).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
@@ -67,14 +82,18 @@ struct PlanUsageBar: View {
                         Text(verbatim: age).font(.system(size: 9)).foregroundStyle(.secondary)
                     }
                 }
-                QuotaTrack(used: quota?.used, color: age != nil ? .secondary : tint(app))
+                QuotaTrack(remaining: quota?.remaining, color: age != nil ? .secondary : tint(app))
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.clockwise").accessibilityHidden(true)
+                    Text(verbatim: countdown ?? "—").monospacedDigit()
+                }.font(.system(size: 9)).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(app.rawValue + " plan usage")
-        .accessibilityValue(quota == nil ? "Unavailable" : value + " used" + (age.map { ", sample age " + $0 } ?? ""))
+        .accessibilityValue(quota == nil ? "Unavailable" : value + " remaining" + (countdown.map { ", resets in " + $0 } ?? ", reset time unavailable") + (age.map { ", sample age " + $0 } ?? ""))
         .help("View " + app.rawValue + " limits and last update")
         .popover(isPresented: Binding(get: { expanded == app }, set: { if !$0 { expanded = nil } })) {
             VStack(alignment: .leading, spacing: 12) {
@@ -85,9 +104,9 @@ struct PlanUsageBar: View {
                             HStack {
                                 Text(item.name)
                                 Spacer()
-                                Text("\(Int(item.used.rounded()))% used").monospacedDigit()
+                                Text("\(Int(item.remaining.rounded()))% left").monospacedDigit()
                             }
-                            QuotaTrack(used: item.used, color: tint(app))
+                            QuotaTrack(remaining: item.remaining, color: tint(app))
                             if let reset = item.reset {
                                 let date = Date(timeIntervalSince1970: reset)
                                 Text((date > now ? "Resets " : "Reset ") + date.formatted(date: .abbreviated, time: .shortened))
@@ -109,13 +128,13 @@ struct PlanUsageBar: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             VStack(alignment: .leading, spacing: 7) {
-                Text("Plan usage").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                Text("Plan remaining").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
                 HStack(spacing: 12) {
                     ForEach(NewChatApp.allCases) { app in summary(app, now: context.date) }
                 }
             }
             .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 10)
-            .overlay(alignment: .top) { Divider() }
+            .overlay(alignment: .bottom) { Divider() }
         }
     }
 }

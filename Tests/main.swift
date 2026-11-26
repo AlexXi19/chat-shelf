@@ -267,3 +267,12 @@ let expiredQuota = QuotaWindow(name: "5 hours", used: 99, reset: 9_999)
 let quotaReading = PlanReading(observed: 5_000, windows: [expiredQuota, weeklyQuota])
 precondition(quotaReading.highest(at: usageDate) == weeklyQuota && quotaReading.ageLabel(at: usageDate) == "1h")
 precondition(PlanReading(observed: 9_999, windows: [expiredQuota]).highest(at: usageDate) == nil)
+
+precondition(weeklyQuota.remaining == 79)
+precondition(weeklyQuota.resetCountdown(at: usageDate) == nil)
+precondition(expiredQuota.resetCountdown(at: usageDate) == nil)
+for (seconds, label) in [(12, "<1m"), (900, "15m"), (3600, "1h"), (9060, "2h 31m"), (183600, "2d 3h")] {
+    let quota = QuotaWindow(name: "Test", used: 0, reset: usageDate.timeIntervalSince1970 + Double(seconds))
+    precondition(quota.remaining == 100 && quota.resetCountdown(at: usageDate) == label)
+}
+precondition(QuotaWindow(name: "Full", used: 100, reset: nil).remaining == 0)

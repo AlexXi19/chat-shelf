@@ -1426,6 +1426,7 @@ struct RecentChats: View {
             }
             .padding(.horizontal, compact ? 9 : 14).padding(.top, launcher ? 14 : 10).padding(.bottom, 8)
 
+            if !launcher { PlanUsageBar(readings: store.planUsage) }
             if !store.notice.isEmpty {
                 Text(store.notice)
                     .font(.caption).foregroundStyle(.secondary)
@@ -1544,7 +1545,6 @@ struct RecentChats: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 14).padding(.vertical, 6)
             }
-            if !launcher { PlanUsageBar(readings: store.planUsage) }
             if launcher {
                 Divider()
                 HStack(spacing: 16) {
