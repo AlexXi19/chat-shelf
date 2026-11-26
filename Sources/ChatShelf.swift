@@ -134,6 +134,7 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
     @Published var notice = "Loading conversations…"
     @Published var feedback = ""
     @Published var selected = ""
+    @Published var launcherMenuTitle = "Open Chat Launcher"
     @Published var hasSavedLayout = false
     @Published var fitHeight = true
     @Published var edgeHide = false
@@ -563,13 +564,33 @@ struct ChatGroup: Identifiable {
     }
 }
 
-private struct LayoutActionStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 11, weight: .medium))
-            .frame(minWidth: 32, minHeight: 21)
-            .background(RoundedRectangle(cornerRadius: 4).fill(.primary.opacity(configuration.isPressed ? 0.15 : 0.065)))
-            .contentShape(Rectangle())
+struct LauncherShortcut: Codable, Equatable {
+    let code: UInt32
+    let modifiers: UInt32
+    let label: String
+
+    static func recorded(_ event: NSEvent) -> Self? {
+        let flags = event.modifierFlags
+        guard event.type == .keyDown, !flags.intersection([.command, .option, .control]).isEmpty else { return nil }
+        let code = Int(event.keyCode)
+        let names = [kVK_Space: "Space", kVK_Tab: "Tab", kVK_Return: "Return",
+                     kVK_UpArrow: "↑", kVK_DownArrow: "↓", kVK_LeftArrow: "←", kVK_RightArrow: "→",
+                     kVK_Delete: "Delete", kVK_ForwardDelete: "⌦", kVK_Home: "Home", kVK_End: "End",
+                     kVK_PageUp: "Page Up", kVK_PageDown: "Page Down"]
+        let key: String
+        if let name = names[code] { key = name }
+        else if let chars = event.characters(byApplyingModifiers: []), chars.count == 1, let scalar = chars.unicodeScalars.first {
+            if (0xF704...0xF717).contains(scalar.value) { key = "F" + String(scalar.value - 0xF703) }
+            else if scalar.value >= 32 && scalar.value < 0xF700 { key = chars.uppercased() }
+            else { return nil }
+        } else { return nil }
+        var mask: UInt32 = 0, label = ""
+        for (flag, bit, symbol): (NSEvent.ModifierFlags, Int, String) in
+            [(.control, controlKey, "⌃"), (.option, optionKey, "⌥"), (.shift, shiftKey, "⇧"), (.command, cmdKey, "⌘")] where flags.contains(flag) {
+            mask |= UInt32(bit)
+            label += symbol
+        }
+        return Self(code: UInt32(code), modifiers: mask, label: label + key)
     }
 }
 
@@ -577,8 +598,8 @@ struct RecentChats: View {
     @ObservedObject var store: Inbox
     @ObservedObject var selection: LauncherSelection
     let launcher: Bool
-    let hotkey: String?
     let openLauncher: () -> Void
+    let editShortcut: () -> Void
     let choose: (Chat) -> Void
     var saveLayout: () -> Void = {}
     var loadLayout: () -> Void = {}
@@ -658,6 +679,9 @@ struct RecentChats: View {
                             }
                         }
                         Divider()
+                        Button(store.launcherMenuTitle, action: openLauncher)
+                        Button("Set Launcher Shortcut…", action: editShortcut)
+                        Divider()
                         Button("Save Layout", action: saveLayout)
                         Button("Load Layout", action: loadLayout).disabled(!store.hasSavedLayout)
                         Divider()
@@ -686,29 +710,6 @@ struct RecentChats: View {
                     }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Change list view")
                 }
                 WindowDragRegion().frame(maxWidth: .infinity).frame(height: 22).accessibilityHidden(true)
-                if !launcher {
-                    HStack(spacing: 2) {
-                        Button("Save", action: saveLayout)
-                            .accessibilityLabel("Save Layout").help("Save current window layout")
-                        Button("Load", action: loadLayout)
-                            .accessibilityLabel("Load Layout").help("Load saved window layout")
-                            .disabled(!store.hasSavedLayout)
-                            .opacity(store.hasSavedLayout ? 1 : 0.4)
-                    }
-                    .buttonStyle(LayoutActionStyle())
-                    .fixedSize()
-                    Button(action: openLauncher) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "rectangle.on.rectangle")
-                            if !compact, let hotkey { Text(hotkey).font(.system(size: 10, weight: .medium)).fixedSize() }
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6).padding(.vertical, 3)
-                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(.secondary.opacity(0.25)))
-                    }
-                    .fixedSize().buttonStyle(.plain).accessibilityLabel("Open chat launcher")
-                    .help("Open chat launcher" + (hotkey.map { " (" + $0 + ")" } ?? ""))
-                }
             }
             .padding(.horizontal, compact ? 9 : 14).padding(.top, launcher ? 14 : 10).padding(.bottom, 8)
 
@@ -863,7 +864,10 @@ final class LauncherPanel: NSPanel {
     private var accessibilityItem: NSMenuItem?
     var hotKey: EventHotKeyRef?
     var handler: EventHandlerRef?
-    var hotkeyLabel: String?
+    private var activeShortcut: LauncherShortcut?
+    private var hotkeyID: UInt32 = 1
+    private var recordingShortcut = false
+    private var launchItem: NSMenuItem?
     var previousApp: NSRunningApplication?
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -905,7 +909,11 @@ final class LauncherPanel: NSPanel {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "text.bubble", accessibilityDescription: "Chat Shelf")
         let menu = NSMenu()
-        for (name, action) in [("Open chat launcher" + (hotkeyLabel.map { "   " + $0 } ?? ""), #selector(toggleLauncher)),
+        launchItem = menu.addItem(withTitle: store.launcherMenuTitle, action: #selector(toggleLauncher), keyEquivalent: "")
+        launchItem?.target = self
+        menu.addItem(withTitle: "Set Launcher Shortcut…", action: #selector(setLauncherShortcut), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        for (name, action) in [
                                ("Show Chat Shelf", #selector(reveal)), ("Hide Chat Shelf", #selector(hideShelf))] {
             menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self
         }
@@ -926,8 +934,9 @@ final class LauncherPanel: NSPanel {
     }
 
     func listView(launcher: Bool) -> RecentChats {
-        RecentChats(store: store, selection: launcher ? selection : shelfPage, launcher: launcher, hotkey: hotkeyLabel,
+        RecentChats(store: store, selection: launcher ? selection : shelfPage, launcher: launcher,
                     openLauncher: { [weak self] in self?.toggleLauncher() },
+                    editShortcut: { [weak self] in self?.setLauncherShortcut() },
                     choose: { [weak self] chat in
                         guard let self else { return }
                         if launcher { self.launcher.orderOut(nil) }
@@ -963,16 +972,78 @@ final class LauncherPanel: NSPanel {
             var id = EventHotKeyID()
             let error = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                           nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-            guard error == noErr, id.signature == 0x53484C46, id.id == 1 else { return OSStatus(eventNotHandledErr) }
+            guard error == noErr, id.signature == 0x53484C46 else { return OSStatus(eventNotHandledErr) }
             let delegate = Unmanaged<ShelfDelegate>.fromOpaque(context).takeUnretainedValue()
-            MainActor.assumeIsolated { delegate.toggleLauncher() }
+            MainActor.assumeIsolated {
+                if delegate.hotkeyID == id.id {
+                    if delegate.recordingShortcut { NSApp.stopModal() }
+                    else { delegate.toggleLauncher() }
+                }
+            }
             return noErr
         }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler)
         guard result == noErr else { return }
-        for (modifiers, label) in [(controlKey | optionKey, "⌃⌥Space"), (controlKey | optionKey | cmdKey, "⌃⌥⌘Space")] {
-            let result = RegisterEventHotKey(UInt32(kVK_Space), UInt32(modifiers), EventHotKeyID(signature: 0x53484C46, id: 1),
-                                             GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &hotKey)
-            if result == noErr { hotkeyLabel = label; break }
+        if let data = UserDefaults.standard.data(forKey: "launcherShortcut"),
+           let custom = try? JSONDecoder().decode(LauncherShortcut.self, from: data) {
+            if !installShortcut(custom) { store.launcherMenuTitle = "Open Chat Launcher (shortcut unavailable)" }
+            return
+        }
+        for (mods, label) in [(controlKey | optionKey, "⌃⌥Space"), (controlKey | optionKey | cmdKey, "⌃⌥⌘Space")] {
+            if installShortcut(.init(code: UInt32(kVK_Space), modifiers: UInt32(mods), label: label)) { return }
+        }
+    }
+
+    private func installShortcut(_ shortcut: LauncherShortcut) -> Bool {
+        guard handler != nil else { return false }
+        if activeShortcut?.code == shortcut.code && activeShortcut?.modifiers == shortcut.modifiers { return true }
+        let next: UInt32 = hotkeyID == 1 ? 2 : 1
+        var replacement: EventHotKeyRef?
+        guard RegisterEventHotKey(shortcut.code, shortcut.modifiers, EventHotKeyID(signature: 0x53484C46, id: next),
+                                  GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &replacement) == noErr,
+              let replacement else { return false }
+        if let hotKey { UnregisterEventHotKey(hotKey) }
+        hotKey = replacement
+        hotkeyID = next
+        activeShortcut = shortcut
+        store.launcherMenuTitle = "Open Chat Launcher   " + shortcut.label
+        launchItem?.title = store.launcherMenuTitle
+        return true
+    }
+
+    @objc func setLauncherShortcut() {
+        guard !recordingShortcut else { return }
+        let alert = NSAlert()
+        alert.messageText = "Launcher shortcut"
+        alert.informativeText = "Press a key with Control, Option, or Command. Press Escape to cancel."
+        alert.addButton(withTitle: "Cancel")
+        let status = NSTextField(labelWithString: activeShortcut.map { "Current shortcut: " + $0.label } ?? "No active shortcut")
+        status.frame = NSRect(x: 0, y: 0, width: 310, height: 22)
+        alert.accessoryView = status
+        let previous = NSWorkspace.shared.frontmostApplication
+        recordingShortcut = true
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.window === alert.window else { return event }
+            if event.keyCode == kVK_Escape { NSApp.stopModal(); return nil }
+            guard !event.isARepeat else { return nil }
+            guard let shortcut = LauncherShortcut.recorded(event) else {
+                status.stringValue = "Include Control, Option, or Command with a key."
+                return nil
+            }
+            guard self.installShortcut(shortcut) else {
+                status.stringValue = "That shortcut is unavailable. Try another."
+                return nil
+            }
+            UserDefaults.standard.set(try? JSONEncoder().encode(shortcut), forKey: "launcherShortcut")
+            NSApp.stopModal()
+            return nil
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        recordingShortcut = false
+        if let previous, previous != NSRunningApplication.current, NSApp.isActive {
+            NSApp.yieldActivation(to: previous)
+            previous.activate(options: [])
         }
     }
 
