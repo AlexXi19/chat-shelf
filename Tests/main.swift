@@ -41,6 +41,9 @@ MainActor.assumeIsolated {
                             status: "Working", host: nil, time: 2)
     search.updateSource([projectMatch, named, titleMatch])
     search.beginSearch()
+    precondition(search.numberedIDs == [projectMatch.id, named.id, titleMatch.id])
+    precondition(search.selectSlot(3) && search.id == titleMatch.id)
+    precondition(!search.selectSlot(0) && !search.selectSlot(4))
     search.search("CAFE")
     precondition(search.results.map(\.key) == ["unicode", "project"])
     search.search("codex 字幕")
@@ -59,6 +62,7 @@ MainActor.assumeIsolated {
     precondition(search.query.isEmpty && search.results == [named])
     search.search("/new")
     precondition(search.newChatChoices == [.claude, .codex, .antigravity] && search.id == NewChatApp.claude.id)
+    precondition(search.slot(for: NewChatApp.antigravity.id) == 3)
     search.step(1, in: search.results)
     search.updateSource([])
     precondition(search.id == NewChatApp.codex.id)
@@ -131,6 +135,8 @@ MainActor.assumeIsolated {
     search.updateSource([ag], catalog: catalog)
     search.search("@agy @demo")
     precondition(search.projectChoices?.count == 2)
+    let numberedProjects = search.projectChoices!
+    precondition(search.selectSlot(2) && search.id == numberedProjects[1].id)
     search.search("@agy @local @demo")
     let localProject = search.projectChoices!.first!
     precondition(search.query == "@agy @local @demo" && search.projectChoices?.count == 1)

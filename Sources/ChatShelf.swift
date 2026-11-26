@@ -182,6 +182,7 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
 }
 
 @MainActor final class Inbox: ObservableObject {
+    let newChatStarted = PassthroughSubject<Void, Never>()
     @Published var rows:[Chat] = []
     @Published var savedProjects: [SavedProject] = []
     @Published var notice = "Loading conversations…"
@@ -270,6 +271,7 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
                 feedback = source.rawValue + " is unavailable."
                 return
             }
+            newChatStarted.send()
             // The Antigravity URL opens the local host. Use the visible workspace's
             // own New Conversation action to retain an active SSH environment.
             if source == .antigravity, (project == nil || project?.host != nil), AXIsProcessTrusted(),
@@ -601,12 +603,27 @@ private struct ShelfRowButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { configuration.label }
 }
 
+private struct ShortcutKeycap: View {
+    let label: String
+    var body: some View {
+        Text(verbatim: label)
+            .font(.system(size: 9, weight: .medium).monospacedDigit())
+            .padding(.horizontal, 3).padding(.vertical, 1)
+            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 3))
+            .fixedSize().accessibilityHidden(true)
+    }
+}
+
 struct ChatRow: View {
     static let minimumHeight: CGFloat = 35
     let chat: Chat
     let selected: Bool
     let showsDetail: Bool
     var shortcutSlot: Int? = nil
+    var launcherRow = false
+    private var shortcutHint: String? {
+        shortcutSlot.map { (launcherRow ? "Control " : "Command Shift ") + String($0) }
+    }
     let compact: Bool
     let theme: ShelfTheme
     private var contrast: Bool { theme != .system }
@@ -656,12 +673,8 @@ struct ChatRow: View {
 
     @ViewBuilder private func badges(stamp: String, state: String) -> some View {
         if let shortcutSlot {
-            Text(verbatim: "⌘⇧" + String(shortcutSlot))
-                .font(.system(size: 9, weight: .medium).monospacedDigit())
+            ShortcutKeycap(label: (launcherRow ? "⌃" : "⌘⇧") + String(shortcutSlot))
                 .foregroundStyle(contrast ? colors.secondary : Color.secondary)
-                .padding(.horizontal, 3).padding(.vertical, 1)
-                .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 3))
-                .fixedSize().accessibilityHidden(true)
         }
         if chat.attention != nil {
             Image(systemName: "questionmark.bubble.fill")
@@ -682,7 +695,7 @@ struct ChatRow: View {
         let preview = detail.map { (chat.previewKind ?? "Latest message") + " · " + $0 }
         let time = Date(timeIntervalSince1970: chat.time).formatted()
         let observed = chat.observedStart ? "Duration since Chat Shelf first observed this run" : nil
-        return [chat.displayTitle, chat.app + " · " + time, shortcutSlot.map { "Open with Command–Shift–" + String($0) }, observed, requestLine ?? preview]
+        return [chat.displayTitle, chat.app + " · " + time, shortcutHint.map { "Open with " + $0 }, observed, requestLine ?? preview]
             .compactMap { $0 }.joined(separator: "\n")
     }
 
@@ -690,7 +703,7 @@ struct ChatRow: View {
         TimelineView(.periodic(from: .now, by: 60)) { tick in
             let stamp = activityTime(chat.time, at: tick.date)
             let state = chat.isWorking ? workingTime(chat, at: tick.date) : stamp
-            let description = [chat.displayTitle, chat.app, shortcutSlot.map { "Command Shift " + String($0) } ?? "", chat.unread == true ? "Unread" : "", state, requestLine ?? detail ?? ""]
+            let description = [chat.displayTitle, chat.app, shortcutHint ?? "", chat.unread == true ? "Unread" : "", state, requestLine ?? detail ?? ""]
                 .filter { !$0.isEmpty }.joined(separator: ", ")
             Button(action: action) {
                 HStack(alignment: .top, spacing: compact ? 5 : 8) {
@@ -1104,6 +1117,21 @@ struct LaunchProject: Identifiable, Hashable {
         if !preserveSelection || !results.contains(where: { $0.id == id }) { reset(results) }
     }
 
+    var numberedIDs: [String] {
+        if let projects = projectChoices { return projects.prefix(9).map(\.id) }
+        if let apps = newChatChoices { return apps.prefix(9).map(\.id) }
+        return results.prefix(9).map(\.id)
+    }
+
+    func slot(for id: String) -> Int? { numberedIDs.firstIndex(of: id).map { $0 + 1 } }
+
+    func selectSlot(_ slot: Int) -> Bool {
+        let ids = numberedIDs
+        guard slot > 0, slot <= ids.count else { return false }
+        id = ids[slot - 1]
+        return true
+    }
+
     @Published var id: String?
     func reset(_ chats: [Chat]) { id = chats.first?.id }
     func step(_ offset: Int, in chats: [Chat]) {
@@ -1231,7 +1259,7 @@ struct RecentChats: View {
 
     private func row(_ chat: Chat, compact: Bool) -> some View {
         ChatRow(chat: chat, selected: launcher ? selection.id == chat.id : store.selected == chat.id,
-                showsDetail: store.detailedIDs.contains(chat.id), shortcutSlot: store.shortcutSlot(for: chat), compact: compact, theme: theme, action: { choose(chat) })
+                showsDetail: store.detailedIDs.contains(chat.id), shortcutSlot: launcher ? selection.slot(for: chat.id) : store.shortcutSlot(for: chat), launcherRow: launcher, compact: compact, theme: theme, action: { choose(chat) })
     }
 
     private func more(_ remaining: Int, action: @escaping () -> Void) -> some View {
@@ -1417,6 +1445,9 @@ struct RecentChats: View {
                                         }
                                     }
                                     Spacer()
+                                    if let slot = selection.slot(for: project.id) {
+                                        ShortcutKeycap(label: "⌃" + String(slot)).foregroundStyle(.secondary)
+                                    }
                                 }
                                 .padding(.horizontal, 12).padding(.vertical, 7)
                                 .background(RoundedRectangle(cornerRadius: 7)
@@ -1442,8 +1473,8 @@ struct RecentChats: View {
                                         Text(app.rawValue).foregroundStyle(.secondary)
                                     } else { Text("New chat in " + app.rawValue) }
                                     Spacer()
-                                    if selection.id == app.id {
-                                        Image(systemName: "return").foregroundStyle(.secondary)
+                                    if let slot = selection.slot(for: app.id) {
+                                        ShortcutKeycap(label: "⌃" + String(slot)).foregroundStyle(.secondary)
                                     }
                                 }
                                 .padding(.horizontal, 12).padding(.vertical, 9)
@@ -1540,6 +1571,76 @@ struct RecentChats: View {
 final class ShelfHostingView<Content: View>: NSHostingView<Content> {
     private weak var list: NSScrollView?
 
+    private var scrollSubscriptions = Set<AnyCancellable>()
+    private var pendingRestore: DispatchWorkItem?
+    private var liveScrolling = false
+
+    func trackShelfPosition(_ store: Inbox) {
+        // Published sends before SwiftUI applies the new collection. Capture the
+        // actual visible outline items while their original frames still exist.
+        store.$rows.dropFirst().sink { [weak self] _ in self?.capturePosition() }
+            .store(in: &scrollSubscriptions)
+        store.newChatStarted.sink { [weak self] in
+            self?.pendingRestore?.cancel()
+            self?.pendingRestore = nil
+            if let list = self?.list { self?.scroll(list, to: -list.contentInsets.top) }
+        }.store(in: &scrollSubscriptions)
+        for notification in [NSScrollView.willStartLiveScrollNotification, NSScrollView.didEndLiveScrollNotification] {
+            NotificationCenter.default.publisher(for: notification).sink { [weak self] note in
+                guard let self, let scroll = note.object as? NSScrollView, scroll === self.list else { return }
+                self.liveScrolling = note.name == NSScrollView.willStartLiveScrollNotification
+                self.pendingRestore?.cancel()
+                self.pendingRestore = nil
+            }.store(in: &scrollSubscriptions)
+        }
+    }
+
+    private func scroll(_ list: NSScrollView, to y: CGFloat) {
+        let clip = list.contentView
+        var bounds = clip.bounds
+        bounds.origin.y = y
+        let target = clip.constrainBoundsRect(bounds).origin
+        if abs(target.y - clip.bounds.minY) > 0.5 {
+            clip.scroll(to: target)
+            list.reflectScrolledClipView(clip)
+        }
+    }
+
+    private func capturePosition() {
+        guard !liveScrolling, pendingRestore == nil, let list,
+              let outline = list.documentView as? NSOutlineView else { return }
+        let y = list.contentView.bounds.minY
+        let atTop = y + list.contentInsets.top <= 3
+        let range = outline.rows(in: outline.visibleRect)
+        var anchors: [(item: Any, offset: CGFloat)] = []
+        if !atTop, range.length > 0 {
+            for row in range.location..<NSMaxRange(range) {
+                if let item = outline.item(atRow: row) {
+                    anchors.append((item, y - outline.rect(ofRow: row).minY))
+                }
+            }
+        }
+        let restore = DispatchWorkItem { [weak self, weak list, weak outline] in
+            guard let self else { return }
+            self.pendingRestore = nil
+            guard !self.liveScrolling, let list, let outline else { return }
+            self.layoutSubtreeIfNeeded()
+            if atTop {
+                self.scroll(list, to: -list.contentInsets.top)
+            } else {
+                for anchor in anchors {
+                    let row = outline.row(forItem: anchor.item)
+                    if row >= 0 {
+                        self.scroll(list, to: outline.rect(ofRow: row).minY + anchor.offset)
+                        break
+                    }
+                }
+            }
+        }
+        pendingRestore = restore
+        DispatchQueue.main.async(execute: restore)
+    }
+
     override func layout() {
         super.layout()
         if list?.window == nil { list = firstScrollView(in: self) }
@@ -1569,9 +1670,61 @@ private struct WindowDragRegion: NSViewRepresentable {
 }
 
 final class LauncherPanel: NSPanel {
+    var handleSlot: ((Int) -> Bool)?
     var handleKey: ((UInt16) -> Bool)?
+
+    private var shortcutTap: CFMachPort?
+
+    override func becomeKey() {
+        super.becomeKey()
+        guard shortcutTap == nil, AXIsProcessTrusted() else { return }
+        // Mission Control can own these digits before AppKit receives them. The
+        // tap is attached only while the launcher is key and handles only slot keys.
+        let callback: CGEventTapCallBack = { _, type, event, context in
+            guard let context else { return Unmanaged.passUnretained(event) }
+            let panel = Unmanaged<LauncherPanel>.fromOpaque(context).takeUnretainedValue()
+            return MainActor.assumeIsolated {
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let tap = panel.shortcutTap { CGEvent.tapEnable(tap: tap, enable: true) }
+                } else if type == .keyDown, panel.isKeyWindow, NSApp.isActive,
+                          event.flags.intersection([.maskControl, .maskShift, .maskAlternate, .maskCommand]) == .maskControl,
+                          let key = NSEvent(cgEvent: event), panel.performSlot(key) {
+                    return nil
+                }
+                return Unmanaged.passUnretained(event)
+            }
+        }
+        for location: CGEventTapLocation in [.cghidEventTap, .cgSessionEventTap] {
+            guard let tap = CGEvent.tapCreate(tap: location, place: .headInsertEventTap, options: .defaultTap,
+                eventsOfInterest: 1 << CGEventType.keyDown.rawValue, callback: callback,
+                userInfo: Unmanaged.passUnretained(self).toOpaque()) else { continue }
+            shortcutTap = tap
+            CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            break
+        }
+    }
+
+    override func resignKey() {
+        if let tap = shortcutTap { CFMachPortInvalidate(tap); shortcutTap = nil }
+        super.resignKey()
+    }
+
+    private func performSlot(_ event: NSEvent) -> Bool {
+        guard isKeyWindow, event.type == .keyDown,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .control,
+              (firstResponder as? NSTextView)?.hasMarkedText() != true,
+              let text = event.characters(byApplyingModifiers: []), text.count == 1,
+              let slot = Int(text), (1...9).contains(slot) else { return false }
+        return event.isARepeat || handleSlot?(slot) == true
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        performSlot(event) || super.performKeyEquivalent(with: event)
+    }
     override var canBecomeKey: Bool { true }
     override func sendEvent(_ event: NSEvent) {
+        if performSlot(event) { return }
         if event.type == .keyDown,
            (firstResponder as? NSTextView)?.hasMarkedText() != true,
            event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
@@ -1706,7 +1859,9 @@ final class LauncherPanel: NSPanel {
         panel.isReleasedWhenClosed = false
         panel.minSize = NSSize(width: 224, height: 220)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        edgeSurface = EdgeSurface(content: ShelfHostingView(rootView: listView(launcher: false)),
+        let shelfContent = ShelfHostingView(rootView: listView(launcher: false))
+        shelfContent.trackShelfPosition(store)
+        edgeSurface = EdgeSurface(content: shelfContent,
                                   frame: panel.contentRect(forFrameRect: panel.frame))
         edgeSurface.pointerEntered = { [weak self] in
             self?.checkEdge(at: NSEvent.mouseLocation, now: ProcessInfo.processInfo.systemUptime)
@@ -1735,6 +1890,10 @@ final class LauncherPanel: NSPanel {
         launcher.contentView = ShelfHostingView(rootView: listView(launcher: true).ignoresSafeArea(.container, edges: .top))
         launcher.contentView?.layoutSubtreeIfNeeded()
         launcher.initialFirstResponder = selection.field
+        launcher.handleSlot = { [weak self] slot in
+            guard let self, self.selection.selectSlot(slot) else { return false }
+            return self.launcherKey(UInt16(kVK_Return))
+        }
         launcher.handleKey = { [weak self] key in self?.launcherKey(key) ?? false }
 
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
