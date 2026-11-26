@@ -14,6 +14,31 @@ MainActor.assumeIsolated {
     precondition(inbox.rows.map(\.key) == ["run", "child", "read"])
     precondition(inbox.rows[1].attention != nil && inbox.rows[1].displayTitle == "Example (fork)")
     let selection = LauncherSelection()
+    let search = LauncherSelection()
+    var named = fixture.rows[0]
+    named.preview = "Unrelated transcript"
+    let titleMatch = Chat(app: "Codex", key: "unicode", title: "Café 字幕", project: "Demo",
+                          status: "Idle", host: nil, time: 1)
+    let projectMatch = Chat(app: "Codex", key: "project", title: "Design", project: "Café",
+                            status: "Working", host: nil, time: 2)
+    search.updateSource([projectMatch, named, titleMatch])
+    search.beginSearch()
+    search.search("CAFE")
+    precondition(search.results.map(\.key) == ["unicode", "project"])
+    search.search("codex 字幕")
+    precondition(search.id == titleMatch.id)
+    search.search("no such chat")
+    precondition(search.results.isEmpty && search.id == nil)
+    search.search("cafe")
+    search.step(1, in: search.results)
+    search.updateSource([titleMatch, projectMatch])
+    precondition(search.id == projectMatch.id)
+    search.updateSource([titleMatch])
+    precondition(search.id == titleMatch.id)
+    search.endSearch()
+    search.updateSource([named])
+    search.beginSearch()
+    precondition(search.query.isEmpty && search.results == [named])
     selection.reset(inbox.rows)
     selection.step(1, in: inbox.rows)
     let selectedID = selection.id

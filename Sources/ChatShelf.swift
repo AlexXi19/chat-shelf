@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Combine
 import QuartzCore
 import Carbon
 import ApplicationServices
@@ -529,15 +530,102 @@ struct ChatRow: View {
     }
 }
 
-@MainActor final class LauncherSelection: ObservableObject {
+@MainActor final class LauncherSelection: NSObject, ObservableObject, NSSearchFieldDelegate {
+    @Published private(set) var results: [Chat] = []
+    @Published private(set) var query = ""
+    private static let batch = 24
+    @Published private(set) var visibleCount = batch
+    @Published private(set) var openings = 0
+    private var source: [Chat] = []
+    private var index: [(title: String, text: String)]?
+    private var dirty = true
+    private var active = false
+    lazy var field: NSSearchField = {
+        let field = NSSearchField()
+        field.placeholderString = "Search chats"
+        field.setAccessibilityLabel("Search chats")
+        field.font = .systemFont(ofSize: 16)
+        field.focusRingType = .none
+        field.isBordered = false
+        field.drawsBackground = false
+        field.sendsSearchStringImmediately = true
+        field.delegate = self
+        return field
+    }()
+
+    func updateSource(_ chats: [Chat]) {
+        source = chats
+        index = nil
+        dirty = true
+        if active { refresh(preserveSelection: true) }
+    }
+
+    func beginSearch() {
+        active = true
+        openings += 1
+        if visibleCount != Self.batch { visibleCount = Self.batch }
+        field.stringValue = ""
+        if !query.isEmpty { query = ""; dirty = true }
+        if dirty { refresh(preserveSelection: false) }
+        else { reset(results) }
+    }
+
+    func showNextBatch(after last: String) {
+        guard active, visibleCount < results.count, results[visibleCount - 1].id == last else { return }
+        visibleCount += Self.batch
+    }
+
+    func endSearch() { active = false }
+
+    func controlTextDidChange(_ notification: Notification) { search(field.stringValue) }
+
+    func search(_ text: String) {
+        guard query != text else { return }
+        query = text
+        if visibleCount != Self.batch { visibleCount = Self.batch }
+        refresh(preserveSelection: false)
+    }
+
+    private func folded(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+    }
+
+    private func refresh(preserveSelection: Bool) {
+        let tokens = folded(query).split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if tokens.isEmpty { results = source }
+        else {
+            if index == nil {
+                index = source.map { chat in
+                    let title = folded(chat.displayTitle)
+                    return (title, title + " " + folded(chat.app + " " + chat.project))
+                }
+            }
+            var titles: [Chat] = [], other: [Chat] = []
+            for (chat, entry) in zip(source, index ?? []) where tokens.allSatisfy(entry.text.contains) {
+                if tokens.allSatisfy(entry.title.contains) { titles.append(chat) }
+                else { other.append(chat) }
+            }
+            results = titles + other
+        }
+        dirty = false
+        if !preserveSelection || !results.contains(where: { $0.id == id }) { reset(results) }
+    }
+
     @Published var id: String?
     func reset(_ chats: [Chat]) { id = chats.first?.id }
     func step(_ offset: Int, in chats: [Chat]) {
         guard !chats.isEmpty else { id = nil; return }
         let index = chats.firstIndex { $0.id == id } ?? 0
         let next = min(chats.count - 1, max(0, index + offset))
+        if next >= visibleCount { visibleCount = next + Self.batch }
         id = chats[next].id
     }
+}
+
+private struct LauncherSearchField: NSViewRepresentable {
+    let selection: LauncherSelection
+    func makeNSView(context: Context) -> NSSearchField { selection.field }
+    func updateNSView(_ field: NSSearchField, context: Context) {}
 }
 
 enum ListMode: String, CaseIterable {
@@ -678,16 +766,11 @@ struct RecentChats: View {
     private func shelf(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: compact ? 4 : 8) {
-                if launcher { Text("Recent chats").font(.system(size: 20, weight: .semibold)) }
+                if launcher {
+                    LauncherSearchField(selection: selection).frame(maxWidth: .infinity).frame(height: 28)
+                }
                 else {
                     Menu {
-                        ForEach(ListMode.allCases, id: \.self) { option in
-                            Button { savedMode = option.rawValue } label: {
-                                if mode == option { Label(option.rawValue, systemImage: "checkmark") }
-                                else { Text(option.rawValue) }
-                            }
-                        }
-                        Divider()
                         Menu("Tasks per Group") {
                             ForEach(GroupPageSize.choices, id: \.self) { count in
                                 Button { tasksPerGroup = count } label: {
@@ -723,12 +806,29 @@ struct RecentChats: View {
                         }
                     } label: {
                         HStack(spacing: 6) {
-                            Text(mode.rawValue).font(.system(size: 17, weight: .semibold))
+                            Text("Chat Shelf").font(.system(size: 17, weight: .semibold))
                             Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary)
                         }
-                    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Change list view")
+                    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Chat Shelf settings").help("Chat Shelf settings")
                 }
-                WindowDragRegion().frame(maxWidth: .infinity).frame(height: 22).accessibilityHidden(true)
+                if !launcher {
+                    WindowDragRegion().frame(maxWidth: .infinity).frame(height: 22).accessibilityHidden(true)
+                    Menu {
+                        ForEach(ListMode.allCases, id: \.self) { option in
+                            Button { savedMode = option.rawValue } label: {
+                                if mode == option { Label(option.rawValue, systemImage: "checkmark") }
+                                else { Text(option.rawValue) }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary)
+                            .frame(width: 28, height: 24).contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel("Group chats").accessibilityValue(mode.rawValue)
+                    .help("Group chats · " + mode.rawValue)
+                }
             }
             .padding(.horizontal, compact ? 9 : 14).padding(.top, launcher ? 14 : 10).padding(.bottom, 8)
 
@@ -737,15 +837,22 @@ struct RecentChats: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .padding(.horizontal, 16).padding(.bottom, 8)
             }
-            if store.rows.isEmpty && store.notice.isEmpty {
+            if launcher && !selection.query.isEmpty && selection.results.isEmpty {
+                Text("No matching chats").foregroundStyle(.secondary).padding()
+            } else if store.rows.isEmpty && store.notice.isEmpty {
                 Text("No recent chats").foregroundStyle(.secondary).padding()
             }
 
             ScrollViewReader { proxy in
                 List {
                     if mode == .recents {
-                        ForEach(store.rows) { chat in
-                            row(chat, compact: compact)
+                        ForEach(launcher ? selection.results.prefix(selection.visibleCount) : store.rows[...]) { chat in
+                            if launcher {
+                                row(chat, compact: compact)
+                                    .onAppear { selection.showNextBatch(after: chat.id) }
+                            } else {
+                                row(chat, compact: compact)
+                            }
                         }
                         .listRowInsets(EdgeInsets(top: 1, leading: compact ? 2 : 7, bottom: 1, trailing: compact ? 2 : 7))
                         .listRowSeparator(.hidden)
@@ -762,6 +869,9 @@ struct RecentChats: View {
                 .scrollContentBackground(.hidden)
                 .contentMargins(.horizontal, compact ? 3 : nil, for: .scrollContent)
                 .contentMargins(.vertical, 4, for: .scrollContent)
+                .onChange(of: selection.openings) { _, _ in
+                    if launcher, let first = selection.results.first { proxy.scrollTo(first.id, anchor: .top) }
+                }
                 .onChange(of: selection.id) { _, id in
                     if launcher, let id { proxy.scrollTo(id) }
                 }
@@ -862,6 +972,7 @@ final class LauncherPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown,
+           (firstResponder as? NSTextView)?.hasMarkedText() != true,
            event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
            handleKey?(event.keyCode) == true { return }
         super.sendEvent(event)
@@ -959,6 +1070,7 @@ final class LauncherPanel: NSPanel {
     private var heightItem: NSMenuItem?
     private var edgeItem: NSMenuItem?
     let selection = LauncherSelection()
+    private var launcherFeed: AnyCancellable?
     let shelfPage = LauncherSelection()
     var panel: NSPanel!
     var launcher: LauncherPanel!
@@ -1011,6 +1123,11 @@ final class LauncherPanel: NSPanel {
         launcher.level = .modalPanel; launcher.isReleasedWhenClosed = false
         launcher.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         launcher.delegate = self
+        launcher.animationBehavior = .none
+        launcherFeed = store.$rows.sink { [weak self] rows in self?.selection.updateSource(rows) }
+        launcher.contentView = ShelfHostingView(rootView: listView(launcher: true).ignoresSafeArea(.container, edges: .top))
+        launcher.contentView?.layoutSubtreeIfNeeded()
+        launcher.initialFirstResponder = selection.field
         launcher.handleKey = { [weak self] key in self?.launcherKey(key) ?? false }
 
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -1164,10 +1281,10 @@ final class LauncherPanel: NSPanel {
 
     func launcherKey(_ key: UInt16) -> Bool {
         switch Int(key) {
-        case kVK_DownArrow: selection.step(1, in: store.rows)
-        case kVK_UpArrow: selection.step(-1, in: store.rows)
+        case kVK_DownArrow: selection.step(1, in: selection.results)
+        case kVK_UpArrow: selection.step(-1, in: selection.results)
         case kVK_Return, kVK_ANSI_KeypadEnter:
-            guard let chat = store.rows.first(where: { $0.id == selection.id }) ?? store.rows.first else { return true }
+            guard let chat = selection.results.first(where: { $0.id == selection.id }) else { return true }
             launcher.orderOut(nil); store.select(chat)
         case kVK_Escape: dismissLauncher()
         default: return false
@@ -1178,14 +1295,14 @@ final class LauncherPanel: NSPanel {
     @objc func toggleLauncher() {
         if launcher.isVisible && launcher.isKeyWindow { dismissLauncher(); return }
         previousApp = NSWorkspace.shared.frontmostApplication
-        selection.reset(store.rows)
-        launcher.contentView = ShelfHostingView(rootView: listView(launcher: true).ignoresSafeArea(.container, edges: .top))
+        selection.beginSearch()
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         if let area = screen?.visibleFrame {
             launcher.setFrameOrigin(NSPoint(x: area.midX - launcher.frame.width / 2, y: area.midY - launcher.frame.height / 2))
         }
         NSApp.activate(ignoringOtherApps: true)
         launcher.makeKeyAndOrderFront(nil)
+        launcher.makeFirstResponder(selection.field)
     }
 
     func dismissLauncher() {
@@ -1197,7 +1314,7 @@ final class LauncherPanel: NSPanel {
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        if notification.object as? NSWindow === launcher { launcher.orderOut(nil) }
+        if notification.object as? NSWindow === launcher { selection.endSearch(); launcher.orderOut(nil) }
     }
 
     private var shelfScreen: NSScreen? {
