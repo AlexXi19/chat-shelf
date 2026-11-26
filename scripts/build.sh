@@ -14,7 +14,7 @@ app="$stage/Chat Shelf.app"
 resources="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$resources/Licenses"
 cp Resources/Info.plist "$app/Contents/"
-cp Collectors/feed.py Collectors/remote.py "$resources/"
+cp Collectors/feed.py Collectors/remote.py Collectors/usage.py "$resources/"
 cp Licenses/*.txt LICENSE "$resources/Licenses/"
 plutil -lint "$app/Contents/Info.plist"
 for architecture in $architectures; do

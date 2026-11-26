@@ -77,6 +77,7 @@ struct Snapshot: Decodable {
     let rows: [Chat]
     let notice: String
     let projects: [SavedProject]?
+    let usage: [String: PlanReading]?
 }
 
 func attribute(_ el: AXUIElement, _ name: String) -> AnyObject? {
@@ -184,6 +185,7 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
 @MainActor final class Inbox: ObservableObject {
     let newChatStarted = PassthroughSubject<Void, Never>()
     @Published var rows:[Chat] = []
+    @Published var planUsage: [String: PlanReading] = [:]
     @Published var savedProjects: [SavedProject] = []
     @Published var notice = "Loading conversations…"
     @Published var feedback = ""
@@ -243,6 +245,8 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
                     await MainActor.run {
                         let projects = snapshot.projects ?? []
                         if self.savedProjects != projects { self.savedProjects = projects }
+                        let usage = snapshot.usage ?? [:]
+                        if self.planUsage != usage { self.planUsage = usage }
                         self.update(snapshot.rows)
                         if self.notice != snapshot.notice { self.notice = snapshot.notice }
                     }
@@ -1540,6 +1544,7 @@ struct RecentChats: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 14).padding(.vertical, 6)
             }
+            if !launcher { PlanUsageBar(readings: store.planUsage) }
             if launcher {
                 Divider()
                 HStack(spacing: 16) {

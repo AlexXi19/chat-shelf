@@ -54,6 +54,12 @@ The default feed stays on your Mac. Chat Shelf checks for changes to local statu
 
 You can use any subset of the apps. An empty first launch shows **No recent chats**. These readers depend on the source apps' on-disk formats and window structure. If a source app update breaks an integration, the other readers continue independently. A chat's project may need to be open in Antigravity before Chat Shelf can focus it.
 
+### Plan usage
+
+The sidebar footer shows the percentage used in each app’s most-used quota window. Click an app to see each limit, its reported reset time when available, and the reading date. Readings over an hour old show their age beside the percentage. A dash means there is no available reading for the current window.
+
+Chat Shelf checks once a minute on this Mac. Codex usage comes from rate-limit events in recent local sessions, Claude usage from Claude Desktop’s saved plan history, and Antigravity usage from the running local app’s quota service. Claude can show an older reading until Desktop records another sample.
+
 ### Optional SSH workspace
 
 To include remote Antigravity chats and live status for Claude Desktop sessions associated with a remote host, put the following in `~/Library/Application Support/Chat Shelf/config.json`. Create the directory if needed and replace the example alias with one from your own SSH config.

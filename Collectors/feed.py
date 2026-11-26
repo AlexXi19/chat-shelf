@@ -7,6 +7,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from usage import read_usage
 from remote import registrations, gravity, gravity_projects, activity_stamp
 
 HOME = Path.home()
@@ -392,7 +393,10 @@ def snapshots(once=False):
     last_stamp = None
     next_full = 0
     remote = RemoteFeed()
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    usage = {}
+    usage_job = None
+    next_usage = 0
+    with ThreadPoolExecutor(max_workers=2) as pool:
         while True:
             try:
                 host = configured_host()
@@ -407,13 +411,25 @@ def snapshots(once=False):
                         remote.online = True
                     except (OSError, ValueError, subprocess.SubprocessError):
                         remote.error = host + ' offline'
-                yield json.dumps(frame(remote.data, host, remote.online, config_error or remote.error),
-                                 separators=(',', ':'))
+                current = frame(remote.data, host, remote.online, config_error or remote.error)
+                usage = read_usage(HOME)
+                if usage:
+                    current['usage'] = usage
+                yield json.dumps(current, separators=(',', ':'))
                 return
             changed = remote.update(host, pool)
+            if usage_job is not None and usage_job.done():
+                usage = usage_job.result()
+                usage_job = None
+                changed = True
+            if usage_job is None and time.monotonic() >= next_usage:
+                usage_job = pool.submit(read_usage, HOME)
+                next_usage = time.monotonic() + 60
             stamp = (config_error, activity_stamp(include_codex=True), claude_metadata_stamp())
             if changed or stamp != last_stamp or time.monotonic() >= next_full:
                 current = frame(remote.data, host, remote.online, config_error or remote.error)
+                if usage:
+                    current['usage'] = usage
                 last_stamp = stamp
                 next_full = time.monotonic() + FULL_REFRESH
                 if current != previous:
