@@ -40,3 +40,21 @@ MainActor.assumeIsolated {
     precondition(ChatGroup.groups(fixture.rows, mode: .project).count == 3)
 }
 print("Passed Swift list and status checks")
+
+let area = CGRect(x: 1512, y: 32, width: 2752, height: 1152)
+let actual = CGRect(x: 1770, y: 48, width: 1100, height: 1000)
+let saved = SavedFrame(display: "test", area: area, frame: actual)
+precondition(saved.restored(in: area) == actual)
+let half = CGRect(x: -1376, y: 0, width: 1376, height: 576)
+precondition(saved.restored(in: half) == CGRect(x: -1247, y: 8, width: 550, height: 500))
+let plan = SavedWorkspace(shelf: saved, windows: [.init(bundle: "example", pid: 123, number: 45, location: saved)])
+let decoded = try JSONDecoder().decode(SavedWorkspace.self, from: JSONEncoder().encode(plan))
+precondition(decoded.windows[0].location == saved && decoded.shelf == saved)
+
+let usable = CGRect(x: -1512, y: 45, width: 1512, height: 900)
+let manual = CGRect(x: -1200, y: 120, width: 250, height: 480)
+precondition(ShelfPlacement.frame(manual, in: usable, fit: true, dock: true) ==
+             CGRect(x: -1512, y: 45, width: 250, height: 900))
+precondition(ShelfPlacement.frame(manual, in: usable, fit: false, dock: false) == manual)
+precondition(ShelfPlacement.isAtLeftEdge(CGPoint(x:-1511,y:80),display:usable,usable:usable))
+precondition(!ShelfPlacement.isAtLeftEdge(CGPoint(x:-1501,y:80),display:usable,usable:usable))

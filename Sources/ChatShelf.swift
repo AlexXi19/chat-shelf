@@ -134,6 +134,9 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
     @Published var notice = "Loading conversations…"
     @Published var feedback = ""
     @Published var selected = ""
+    @Published var hasSavedLayout = false
+    @Published var fitHeight = true
+    @Published var edgeHide = false
     var process: Process?
     var opening: Task<Void,Never>?
     private(set) var detailedIDs = Set<String>()
@@ -567,6 +570,10 @@ struct RecentChats: View {
     let hotkey: String?
     let openLauncher: () -> Void
     let choose: (Chat) -> Void
+    var saveLayout: () -> Void = {}
+    var loadLayout: () -> Void = {}
+    var toggleHeight: () -> Void = {}
+    var toggleEdge: () -> Void = {}
 
     @Environment(\.colorScheme) private var inheritedScheme
     @AppStorage("chatShelfTheme") private var theme: ShelfTheme = .soft
@@ -641,6 +648,18 @@ struct RecentChats: View {
                             }
                         }
                         Divider()
+                        Button("Save Layout", action: saveLayout)
+                        Button("Load Layout", action: loadLayout).disabled(!store.hasSavedLayout)
+                        Divider()
+                        Button(action: toggleHeight) {
+                            if store.fitHeight { Label("Fit Screen Height", systemImage: "checkmark") }
+                            else { Text("Fit Screen Height") }
+                        }
+                        Button(action: toggleEdge) {
+                            if store.edgeHide { Label("Auto-hide at Left Edge", systemImage: "checkmark") }
+                            else { Text("Auto-hide at Left Edge") }
+                        }
+                        Divider()
                         Menu("Appearance") {
                             ForEach(ShelfTheme.allCases, id: \.self) { choice in
                                 Button { theme = choice } label: {
@@ -658,6 +677,12 @@ struct RecentChats: View {
                 }
                 WindowDragRegion().frame(maxWidth: .infinity).frame(height: 22).accessibilityHidden(true)
                 if !launcher {
+                    Button(action: store.hasSavedLayout ? loadLayout : saveLayout) {
+                        Image(systemName: "rectangle.split.2x1").frame(width: 22, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(store.hasSavedLayout ? "Load Layout" : "Save Layout")
+                    .help(store.hasSavedLayout ? "Load Layout" : "Save Layout")
                     Button(action: openLauncher) {
                         HStack(spacing: 4) {
                             Image(systemName: "rectangle.on.rectangle")
@@ -807,6 +832,15 @@ final class LauncherPanel: NSPanel {
 
 @MainActor final class ShelfDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let store = Inbox()
+    let layout = WorkspaceLayout()
+    private var edgeTimer: Timer?
+    private var menuDepth = 0
+    private var hideAfter: TimeInterval = 0
+    private var lastScreenNumber: NSNumber?
+    private var manualHidden = false
+    private var fittingPanel = false
+    private var heightItem: NSMenuItem?
+    private var edgeItem: NSMenuItem?
     let selection = LauncherSelection()
     let shelfPage = LauncherSelection()
     var panel: NSPanel!
@@ -819,6 +853,10 @@ final class LauncherPanel: NSPanel {
     var previousApp: NSRunningApplication?
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        UserDefaults.standard.register(defaults: ["shelfFitScreenHeight": true, "shelfAutoHideLeft": false])
+        store.fitHeight = UserDefaults.standard.bool(forKey: "shelfFitScreenHeight")
+        store.edgeHide = UserDefaults.standard.bool(forKey: "shelfAutoHideLeft")
+        store.hasSavedLayout = layout.hasSaved
         registerLauncherShortcut()
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 314, height: 646),
                         styleMask: [.nonactivatingPanel, .resizable],
@@ -836,6 +874,10 @@ final class LauncherPanel: NSPanel {
             panel.setFrameTopLeftPoint(NSPoint(x: screen.visibleFrame.maxX - panel.frame.width - 8, y: screen.visibleFrame.maxY - 12))
         }
         panel.setFrameAutosaveName("ChatShelfPanel")
+        panel.delegate = self
+        updatePanelFrame()
+        NotificationCenter.default.addObserver(self, selector: #selector(menuOpened), name: NSMenu.didBeginTrackingNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(menuClosed), name: NSMenu.didEndTrackingNotification, object: nil)
 
         launcher = LauncherPanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 412),
                                  styleMask: [.borderless], backing: .buffered, defer: false)
@@ -854,12 +896,18 @@ final class LauncherPanel: NSPanel {
             menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self
         }
         menu.addItem(.separator())
+        heightItem = menu.addItem(withTitle: "Fit Screen Height", action: #selector(toggleFitHeight), keyEquivalent: "")
+        heightItem?.target = self
+        edgeItem = menu.addItem(withTitle: "Auto-hide at Left Edge", action: #selector(toggleAutoHide), keyEquivalent: "")
+        edgeItem?.target = self
+        menu.addItem(.separator())
         menu.delegate = self
         accessibilityItem = menu.addItem(withTitle: "Accessibility Settings…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
         accessibilityItem?.target = self
         menu.addItem(withTitle: "Quit Chat Shelf", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         item.menu = menu
         reveal()
+        updateEdgeTimer()
         store.start()
     }
 
@@ -870,7 +918,28 @@ final class LauncherPanel: NSPanel {
                         guard let self else { return }
                         if launcher { self.launcher.orderOut(nil) }
                         self.store.select(chat)
-                    })
+                    }, saveLayout: { [weak self] in self?.saveLayout() },
+                    loadLayout: { [weak self] in self?.loadLayout() },
+                    toggleHeight: { [weak self] in self?.toggleFitHeight() },
+                    toggleEdge: { [weak self] in self?.toggleAutoHide() })
+    }
+
+    func saveLayout() {
+        do {
+            try layout.save(panel: panel)
+            store.hasSavedLayout = true
+            store.feedback = "Layout saved."
+        } catch { store.feedback = error.localizedDescription }
+    }
+
+    func loadLayout() {
+        Task {
+            do {
+                let skipped = try await layout.load(panel: panel)
+                updatePanelFrame()
+                store.feedback = skipped == 0 ? "Layout loaded." : "Layout loaded · \(skipped) unavailable."
+            } catch { store.feedback = error.localizedDescription }
+        }
     }
 
     func registerLauncherShortcut() {
@@ -931,7 +1000,74 @@ final class LauncherPanel: NSPanel {
         if notification.object as? NSWindow === launcher { launcher.orderOut(nil) }
     }
 
+    private var shelfScreen: NSScreen? {
+        let screens = NSScreen.screens
+        if panel.isVisible, let screen = panel.screen { return screen }
+        return screens.first { $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber == lastScreenNumber }
+            ?? panel.screen ?? NSScreen.main
+    }
+
+    private func updatePanelFrame() {
+        guard let panel, !fittingPanel, let screen = shelfScreen else { return }
+        lastScreenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        let frame = ShelfPlacement.frame(panel.frame, in: screen.visibleFrame, fit: store.fitHeight, dock: store.edgeHide)
+        if panel.frame != frame {
+            fittingPanel = true
+            panel.setFrame(frame, display: panel.isVisible)
+            fittingPanel = false
+        }
+    }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) { updatePanelFrame() }
+    func windowDidChangeScreen(_ notification: Notification) {
+        if notification.object as? NSWindow === panel { updatePanelFrame() }
+    }
+    func windowDidEndLiveResize(_ notification: Notification) {
+        if notification.object as? NSWindow === panel { updatePanelFrame() }
+    }
+    @objc func toggleFitHeight() {
+        store.fitHeight.toggle()
+        UserDefaults.standard.set(store.fitHeight, forKey: "shelfFitScreenHeight")
+        updatePanelFrame()
+    }
+    @objc func toggleAutoHide() {
+        store.edgeHide.toggle()
+        UserDefaults.standard.set(store.edgeHide, forKey: "shelfAutoHideLeft")
+        updateEdgeTimer()
+        reveal()
+    }
+    @objc private func menuOpened() { menuDepth += 1 }
+    @objc private func menuClosed() {
+        menuDepth = max(0, menuDepth - 1)
+        hideAfter = ProcessInfo.processInfo.systemUptime + 0.65
+    }
+
+    private func updateEdgeTimer() {
+        edgeTimer?.invalidate()
+        edgeTimer = nil
+        guard store.edgeHide else { return }
+        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkEdge(at: NSEvent.mouseLocation, now: ProcessInfo.processInfo.systemUptime) }
+        }
+        timer.tolerance = 0.025
+        RunLoop.main.add(timer, forMode: .common)
+        edgeTimer = timer
+    }
+    func checkEdge(at mouse: CGPoint, now: TimeInterval) {
+        guard store.edgeHide, !manualHidden, menuDepth == 0, !launcher.isVisible,
+              !panel.inLiveResize, NSEvent.pressedMouseButtons == 0, let screen = shelfScreen else { return }
+        let atEdge = ShelfPlacement.isAtLeftEdge(mouse, display:screen.frame, usable:screen.visibleFrame)
+        if panel.isVisible {
+            if atEdge || panel.frame.insetBy(dx: -3, dy: -3).contains(mouse) { hideAfter = now + 0.65 }
+            else if now >= hideAfter { panel.orderOut(nil) }
+        } else if atEdge {
+            reveal()
+        }
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
+        heightItem?.state = store.fitHeight ? .on : .off
+        edgeItem?.state = store.edgeHide ? .on : .off
         accessibilityItem?.state = AXIsProcessTrusted() ? .on : .off
     }
 
@@ -941,8 +1077,13 @@ final class LauncherPanel: NSPanel {
         }
     }
 
-    @objc func reveal() { panel.orderFrontRegardless() }
-    @objc func hideShelf() { panel.orderOut(nil) }
+    @objc func reveal() {
+        manualHidden = false
+        updatePanelFrame()
+        hideAfter = ProcessInfo.processInfo.systemUptime + 1.4
+        panel.orderFrontRegardless()
+    }
+    @objc func hideShelf() { manualHidden = !store.edgeHide; panel.orderOut(nil) }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool { reveal(); return true }
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let url = urls.last, url.scheme == "chatshelf" else { return }
@@ -950,6 +1091,7 @@ final class LauncherPanel: NSPanel {
         if url.host == "open", let chat = store.rows.first(where: { $0.key == url.lastPathComponent }) { store.select(chat) }
     }
     func applicationWillTerminate(_ n: Notification) {
+        edgeTimer?.invalidate()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let handler { RemoveEventHandler(handler) }
         if let process = store.process, process.isRunning { process.terminate() }
