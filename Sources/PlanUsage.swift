@@ -4,6 +4,7 @@ struct QuotaWindow: Decodable, Equatable {
     let name: String
     let used: Double
     let reset: Double?
+    var period: String? = nil
 
     var remaining: Double { min(100, max(0, 100 - used)) }
 
@@ -24,8 +25,11 @@ struct PlanReading: Decodable, Equatable {
     let observed: Double
     let windows: [QuotaWindow]
 
-    func highest(at date: Date) -> QuotaWindow? {
-        windows.filter { ($0.reset ?? .infinity) > date.timeIntervalSince1970 }
+    func summaryWindow(for app: NewChatApp, at date: Date) -> QuotaWindow? {
+        windows.filter { window in
+            guard (window.reset ?? .infinity) > date.timeIntervalSince1970 else { return false }
+            return app != .antigravity || window.period == "weekly" || window.period == "7d"
+        }
             .max { $0.used < $1.used }
     }
 
@@ -68,33 +72,29 @@ struct PlanUsageBar: View {
 
     private func summary(_ app: NewChatApp, now: Date) -> some View {
         let reading = readings[app.rawValue]
-        let quota = reading?.highest(at: now)
-        let label = app == .claude ? "Claude" : app.rawValue
+        let quota = reading?.summaryWindow(for: app, at: now)
         let age = reading?.ageLabel(at: now)
         let value = quota.map { "\(Int($0.remaining.rounded()))%" } ?? "—"
         let countdown = quota?.resetCountdown(at: now)
+        let detail = [app.rawValue, quota?.name, quota.map { _ in value + " left" },
+                      countdown.map { "Resets in " + $0 }, age.map { "Updated " + $0 + " ago" }]
+            .compactMap { $0 }.joined(separator: " · ")
         return Button { expanded = app } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(label).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
-                HStack(spacing: 3) {
-                    Text(verbatim: value).font(.system(size: 13, weight: .semibold)).monospacedDigit()
-                    if let age, quota != nil {
-                        Text(verbatim: age).font(.system(size: 9)).foregroundStyle(.secondary)
-                    }
+            HStack(spacing: 2) {
+                if let icon = SourceIcons.icons[app.bundle] {
+                    Image(nsImage: icon).resizable().frame(width: 12, height: 12)
+                } else {
+                    Text(String(app.rawValue.prefix(1))).font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(tint(app))
                 }
-                QuotaTrack(remaining: quota?.remaining, color: age != nil ? .secondary : tint(app))
-                HStack(spacing: 3) {
-                    Image(systemName: "arrow.clockwise").accessibilityHidden(true)
-                    Text(verbatim: countdown ?? "—").monospacedDigit()
-                }.font(.system(size: 9)).foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+                Text(verbatim: value).font(.system(size: 10, weight: .medium)).monospacedDigit()
+            }.fixedSize().padding(.horizontal, 1).frame(height: 22)
+             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(app.rawValue + " plan usage")
-        .accessibilityValue(quota == nil ? "Unavailable" : value + " remaining" + (countdown.map { ", resets in " + $0 } ?? ", reset time unavailable") + (age.map { ", sample age " + $0 } ?? ""))
-        .help("View " + app.rawValue + " limits and last update")
+        .accessibilityLabel(app.rawValue + " plan remaining")
+        .accessibilityValue(quota == nil ? "Unavailable" : detail)
+        .help(quota == nil ? app.rawValue + " · No current quota reading" : detail)
         .popover(isPresented: Binding(get: { expanded == app }, set: { if !$0 { expanded = nil } })) {
             VStack(alignment: .leading, spacing: 12) {
                 Text(app.rawValue + " plan usage").font(.headline)
@@ -127,14 +127,10 @@ struct PlanUsageBar: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
-            VStack(alignment: .leading, spacing: 7) {
-                Text("Plan remaining").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                HStack(spacing: 12) {
-                    ForEach(NewChatApp.allCases) { app in summary(app, now: context.date) }
-                }
+            HStack(spacing: 4) {
+                ForEach(NewChatApp.allCases) { app in summary(app, now: context.date) }
             }
-            .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 10)
-            .overlay(alignment: .bottom) { Divider() }
         }
+        .fixedSize()
     }
 }

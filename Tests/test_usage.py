@@ -41,4 +41,5 @@ class UsageTests(unittest.TestCase):
         buckets = [{'window': '5h', 'remainingFraction': 0},
                    {'window': 'weekly', 'remainingFraction': .75}, {'window': 'weekly'}]
         measured = usage.gravity_windows({'response': {'groups': [{'displayName': 'Gemini', 'buckets': buckets}]}})
-        self.assertEqual(measured, [usage.window('Gemini · 5 hours', 100), usage.window('Gemini · Weekly', 25)])
+        self.assertEqual(measured, [dict(usage.window('Gemini · 5 hours', 100), period='5h'),
+                                    dict(usage.window('Gemini · Weekly', 25), period='weekly')])

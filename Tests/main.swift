@@ -265,8 +265,8 @@ let usageDate = Date(timeIntervalSince1970: 10_000)
 let weeklyQuota = QuotaWindow(name: "Weekly", used: 21, reset: nil)
 let expiredQuota = QuotaWindow(name: "5 hours", used: 99, reset: 9_999)
 let quotaReading = PlanReading(observed: 5_000, windows: [expiredQuota, weeklyQuota])
-precondition(quotaReading.highest(at: usageDate) == weeklyQuota && quotaReading.ageLabel(at: usageDate) == "1h")
-precondition(PlanReading(observed: 9_999, windows: [expiredQuota]).highest(at: usageDate) == nil)
+precondition(quotaReading.summaryWindow(for: .codex, at: usageDate) == weeklyQuota && quotaReading.ageLabel(at: usageDate) == "1h")
+precondition(PlanReading(observed: 9_999, windows: [expiredQuota]).summaryWindow(for: .codex, at: usageDate) == nil)
 
 precondition(weeklyQuota.remaining == 79)
 precondition(weeklyQuota.resetCountdown(at: usageDate) == nil)
@@ -276,3 +276,10 @@ for (seconds, label) in [(12, "<1m"), (900, "15m"), (3600, "1h"), (9060, "2h 31m
     precondition(quota.remaining == 100 && quota.resetCountdown(at: usageDate) == label)
 }
 precondition(QuotaWindow(name: "Full", used: 100, reset: nil).remaining == 0)
+
+let weeklyGravity = QuotaWindow(name: "Group A · Weekly", used: 31, reset: 20_000, period: "weekly")
+let otherWeekly = QuotaWindow(name: "Group B · Weekly", used: 9, reset: nil, period: "7d")
+let sessionGravity = QuotaWindow(name: "Group A · 5 hours", used: 85, reset: nil, period: "5h")
+let gravityReading = PlanReading(observed: 9990, windows: [sessionGravity, otherWeekly, weeklyGravity])
+precondition(gravityReading.summaryWindow(for: .antigravity, at: usageDate) == weeklyGravity)
+precondition(PlanReading(observed: 9990, windows: [sessionGravity]).summaryWindow(for: .antigravity, at: usageDate) == nil)

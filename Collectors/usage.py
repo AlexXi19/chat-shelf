@@ -109,10 +109,11 @@ def gravity_windows(data):
             if type(fraction) not in (int, float):
                 continue
             period = bucket.get('window')
-            label = {'5h': '5 hours', 'weekly': 'Weekly'}.get(period, period or 'Limit')
+            label = {'5h': '5 hours', 'weekly': 'Weekly', '7d': 'Weekly'}.get(period, period or 'Limit')
             name = group.get('displayName') or 'Models'
             entry = window(name + ' · ' + label, (1 - fraction) * 100, timestamp(bucket.get('resetTime')))
             if entry:
+                entry['period'] = period
                 windows.append(entry)
     return windows
 

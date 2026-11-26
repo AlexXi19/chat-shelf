@@ -1406,7 +1406,11 @@ struct RecentChats: View {
                      .accessibilityLabel("Settings").help("Settings")
                 }
                 if !launcher {
-                    WindowDragRegion().frame(maxWidth: .infinity).frame(height: 22).accessibilityHidden(true)
+                    ZStack {
+                        WindowDragRegion().accessibilityHidden(true)
+                        PlanUsageBar(readings: store.planUsage)
+                    }
+                    .frame(maxWidth: .infinity).frame(height: 22)
                     Menu {
                         ForEach(ListMode.allCases, id: \.self) { option in
                             Button { savedMode = option.rawValue } label: {
@@ -1426,7 +1430,6 @@ struct RecentChats: View {
             }
             .padding(.horizontal, compact ? 9 : 14).padding(.top, launcher ? 14 : 10).padding(.bottom, 8)
 
-            if !launcher { PlanUsageBar(readings: store.planUsage) }
             if !store.notice.isEmpty {
                 Text(store.notice)
                     .font(.caption).foregroundStyle(.secondary)
