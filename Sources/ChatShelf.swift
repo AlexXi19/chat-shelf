@@ -389,6 +389,7 @@ struct ChatRow: View {
     let chat: Chat
     let selected: Bool
     let showsDetail: Bool
+    let compact: Bool
     let theme: ShelfTheme
     private var contrast: Bool { theme != .system }
     private var colors: ShelfColors { theme.palette }
@@ -435,6 +436,22 @@ struct ChatRow: View {
         }
     }
 
+    @ViewBuilder private func badges(stamp: String, state: String) -> some View {
+        if chat.attention != nil {
+            Image(systemName: "questionmark.bubble.fill")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(attentionColor).fixedSize().accessibilityHidden(true)
+        } else if chat.unread == true {
+            Circle().fill(contrast ? colors.unread : Color.blue).frame(width: 6, height: 6)
+        }
+        if chat.isWorking && contrast {
+            WorkingSignal(label: state == "Working" ? state : state.replacingOccurrences(of: "Working · ", with: ""), color: colors.working)
+                .fixedSize()
+        } else if !chat.isWorking {
+            Text(stamp).font(.system(size: 10)).foregroundStyle(contrast ? colors.secondary : Color.secondary).fixedSize()
+        }
+    }
+
     private var tooltip: String {
         let preview = detail.map { (chat.previewKind ?? "Latest message") + " · " + $0 }
         let time = Date(timeIntervalSince1970: chat.time).formatted()
@@ -450,7 +467,7 @@ struct ChatRow: View {
             let description = [chat.displayTitle, chat.app, chat.unread == true ? "Unread" : "", state, requestLine ?? detail ?? ""]
                 .filter { !$0.isEmpty }.joined(separator: ", ")
             Button(action: action) {
-                HStack(alignment: .top, spacing: 8) {
+                HStack(alignment: .top, spacing: compact ? 5 : 8) {
                     Group {
                         if let icon = SourceIcons.icons[chat.bundle] {
                             Image(nsImage: icon).resizable().interpolation(.high)
@@ -459,7 +476,7 @@ struct ChatRow: View {
                         }
                     }
                     .frame(width: 16, height: 16)
-                    .padding(2)
+                    .padding(compact ? 0 : 2)
                     .background(RoundedRectangle(cornerRadius: 5).fill(theme == .agent ? ShelfPalette.source(chat.app).opacity(0.16) : Color.clear))
                     .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(theme == .agent ? ShelfPalette.source(chat.app) : Color.clear, lineWidth: 1))
                     .accessibilityHidden(true)
@@ -467,25 +484,20 @@ struct ChatRow: View {
                         HStack(alignment: .firstTextBaseline, spacing: 5) {
                             rowTitle.font(.system(size: 13, weight: chat.unread == true ? .semibold : .regular))
                             Spacer(minLength: 0)
-                            if chat.attention != nil {
-                                Image(systemName: "questionmark.bubble.fill")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(attentionColor).fixedSize().accessibilityHidden(true)
-                            } else if chat.unread == true {
-                                Circle().fill(contrast ? colors.unread : Color.blue).frame(width: 6, height: 6)
-                            }
-                            if chat.isWorking && contrast {
-                                WorkingSignal(label: state == "Working" ? state : state.replacingOccurrences(of: "Working · ", with: ""), color: colors.working)
-                                    .fixedSize()
-                            } else if !chat.isWorking {
-                                Text(stamp).font(.system(size: 10)).foregroundStyle(contrast ? colors.secondary : Color.secondary).fixedSize()
-                            }
+                            if !compact || !showsDetail { badges(stamp: stamp, state: state) }
                         }
                         if chat.isWorking && !contrast { WorkingSignal(label: state, color: .teal) }
-                        previewLine
+                        if compact && showsDetail {
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                previewLine.frame(maxWidth: .infinity, alignment: .leading)
+                                badges(stamp: stamp, state: state)
+                            }
+                        } else {
+                            previewLine
+                        }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, 9).padding(.vertical, 7)
+                .padding(.horizontal, compact ? 5 : 9).padding(.vertical, 7)
                 .frame(minHeight: 35)
                 .contentShape(Rectangle())
                 .background {
@@ -566,9 +578,9 @@ struct RecentChats: View {
     @State private var groupCount = 10
     private var mode: ListMode { launcher ? .recents : ListMode(rawValue: savedMode) ?? .recents }
 
-    private func row(_ chat: Chat) -> some View {
+    private func row(_ chat: Chat, compact: Bool) -> some View {
         ChatRow(chat: chat, selected: launcher ? selection.id == chat.id : store.selected == chat.id,
-                showsDetail: store.detailedIDs.contains(chat.id), theme: theme, action: { choose(chat) })
+                showsDetail: store.detailedIDs.contains(chat.id), compact: compact, theme: theme, action: { choose(chat) })
     }
 
     private func more(_ remaining: Int, action: @escaping () -> Void) -> some View {
@@ -577,9 +589,9 @@ struct RecentChats: View {
             .frame(maxWidth: .infinity).padding(.vertical, 8)
     }
 
-    @ViewBuilder private func grouped() -> some View {
+    @ViewBuilder private func grouped(compact: Bool) -> some View {
         let working = store.rows.prefix(while: { $0.isWorking })
-        ForEach(working.prefix(workingLimit)) { row($0) }
+        ForEach(working.prefix(workingLimit)) { row($0, compact: compact) }
         if working.count > workingLimit {
             more(working.count - workingLimit) { workingLimit += 10 }
         }
@@ -603,7 +615,7 @@ struct RecentChats: View {
             }.buttonStyle(.plain).help(mode == .project ? group.chats[0].project : group.title)
             if open {
                 let limit = groupLimits[group.id] ?? 10
-                ForEach(group.chats.prefix(limit)) { row($0) }
+                ForEach(group.chats.prefix(limit)) { row($0, compact: compact) }
                 if group.chats.count > limit { more(group.chats.count - limit) { groupLimits[group.id] = limit + 10 } }
             }
         }
@@ -611,6 +623,12 @@ struct RecentChats: View {
     }
 
     var body: some View {
+        GeometryReader { geometry in
+            shelf(compact: geometry.size.width < 300)
+        }
+    }
+
+    private func shelf(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 if launcher { Text("Recent chats").font(.system(size: 20, weight: .semibold)) }
@@ -643,13 +661,13 @@ struct RecentChats: View {
                     Button(action: openLauncher) {
                         HStack(spacing: 4) {
                             Image(systemName: "rectangle.on.rectangle")
-                            if let hotkey { Text(hotkey).font(.system(size: 10, weight: .medium)) }
+                            if !compact, let hotkey { Text(hotkey).font(.system(size: 10, weight: .medium)).fixedSize() }
                         }
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 3)
                         .overlay(RoundedRectangle(cornerRadius: 4).stroke(.secondary.opacity(0.25)))
                     }
-                    .buttonStyle(.plain).accessibilityLabel("Open chat launcher")
+                    .fixedSize().buttonStyle(.plain).accessibilityLabel("Open chat launcher")
                     .help("Open chat launcher" + (hotkey.map { " (" + $0 + ")" } ?? ""))
                 }
             }
@@ -668,14 +686,14 @@ struct RecentChats: View {
                 List {
                     if mode == .recents {
                         ForEach(store.rows) { chat in
-                            row(chat)
+                            row(chat, compact: compact)
                         }
-                        .listRowInsets(EdgeInsets(top: 1, leading: 7, bottom: 1, trailing: 7))
+                        .listRowInsets(EdgeInsets(top: 1, leading: compact ? 2 : 7, bottom: 1, trailing: compact ? 2 : 7))
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                     } else {
-                        grouped()
-                            .listRowInsets(EdgeInsets(top: 1, leading: 7, bottom: 1, trailing: 7))
+                        grouped(compact: compact)
+                            .listRowInsets(EdgeInsets(top: 1, leading: compact ? 2 : 7, bottom: 1, trailing: compact ? 2 : 7))
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
                     }
@@ -683,6 +701,7 @@ struct RecentChats: View {
                 .listStyle(.plain)
                 .environment(\.defaultMinListRowHeight, 1)
                 .scrollContentBackground(.hidden)
+                .contentMargins(.horizontal, compact ? 3 : nil, for: .scrollContent)
                 .contentMargins(.vertical, 4, for: .scrollContent)
                 .onChange(of: selection.id) { _, id in
                     if launcher, let id { proxy.scrollTo(id) }
@@ -723,6 +742,46 @@ struct RecentChats: View {
         }
         .environment(\.colorScheme, theme.colorScheme ?? inheritedScheme)
         .preferredColorScheme(theme.colorScheme)
+    }
+}
+
+// Retain the entire native hit target while drawing only a narrow thumb.
+final class ShelfScroller: NSScroller {
+    override func draw(_ dirtyRect: NSRect) {
+        guard isEnabled, knobProportion < 1 else { return }
+        let knob = rect(for: .knob)
+        guard knob.height > 0 else { return }
+        let hovering = window.map { bounds.contains(convert($0.mouseLocationOutsideOfEventStream, from: nil)) } ?? false
+        let thumb = NSRect(x: knob.midX - 2, y: knob.minY, width: 4, height: knob.height)
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        NSColor.labelColor.withAlphaComponent(highContrast ? 0.5 : (hovering ? 0.29 : 0.13)).setFill()
+        NSBezierPath(roundedRect: thumb, xRadius: 2, yRadius: 2).fill()
+    }
+
+    override func mouseEntered(with event: NSEvent) { super.mouseEntered(with: event); needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { super.mouseExited(with: event); needsDisplay = true }
+}
+
+final class ShelfHostingView<Content: View>: NSHostingView<Content> {
+    private weak var list: NSScrollView?
+
+    override func layout() {
+        super.layout()
+        if list?.window == nil { list = firstScrollView(in: self) }
+        guard let list, let original = list.verticalScroller, !(original is ShelfScroller) else { return }
+        let scroller = ShelfScroller(frame: original.frame)
+        // A native legacy scroller calls draw(_:); overlay scrollers paint their own track.
+        list.scrollerStyle = .legacy
+        list.verticalScroller = scroller
+        list.autohidesScrollers = true
+    }
+
+    private func firstScrollView(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView { return scroll }
+        for child in view.subviews {
+            if let scroll = firstScrollView(in: child) { return scroll }
+        }
+        return nil
     }
 }
 
@@ -772,7 +831,7 @@ final class LauncherPanel: NSPanel {
         panel.isReleasedWhenClosed = false
         panel.minSize = NSSize(width: 224, height: 220)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.contentView = NSHostingView(rootView: listView(launcher: false))
+        panel.contentView = ShelfHostingView(rootView: listView(launcher: false))
         if !panel.setFrameUsingName("ChatShelfPanel"), let screen = NSScreen.main {
             panel.setFrameTopLeftPoint(NSPoint(x: screen.visibleFrame.maxX - panel.frame.width - 8, y: screen.visibleFrame.maxY - 12))
         }
@@ -851,7 +910,7 @@ final class LauncherPanel: NSPanel {
         if launcher.isVisible && launcher.isKeyWindow { dismissLauncher(); return }
         previousApp = NSWorkspace.shared.frontmostApplication
         selection.reset(store.rows)
-        launcher.contentView = NSHostingView(rootView: listView(launcher: true).ignoresSafeArea(.container, edges: .top))
+        launcher.contentView = ShelfHostingView(rootView: listView(launcher: true).ignoresSafeArea(.container, edges: .top))
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         if let area = screen?.visibleFrame {
             launcher.setFrameOrigin(NSPoint(x: area.midX - launcher.frame.width / 2, y: area.midY - launcher.frame.height / 2))
