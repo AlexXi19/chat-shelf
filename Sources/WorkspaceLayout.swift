@@ -53,17 +53,56 @@ private struct LayoutFailure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-private extension NSScreen {
+extension NSScreen {
     var layoutID: String {
         guard let n = deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
               let uuid = CGDisplayCreateUUIDFromDisplayID(n.uint32Value)?.takeRetainedValue() else { return "" }
         return CFUUIDCreateString(nil, uuid) as String
     }
 
+    var shelfDisplayID: String {
+        guard let number = deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return localizedName }
+        if CGDisplayIsBuiltin(number.uint32Value) != 0 { return ShelfDisplaySettings.builtIn }
+        let uuid = layoutID
+        return uuid.isEmpty ? "display-\(number)" : uuid
+    }
+
     var desktopRect: CGRect {
         let r = visibleFrame
         return CGRect(x: r.minX, y: (NSScreen.screens.first?.frame.maxY ?? 0) - r.maxY,
                       width: r.width, height: r.height)
+    }
+}
+
+struct ShelfDisplayChoice: Identifiable, Equatable {
+    let id, name: String
+    let autoHide: Bool
+}
+
+struct ShelfDisplaySettings {
+    static let builtIn = "built-in"
+    let defaults: UserDefaults
+    private let modesKey = "shelfAutoHideByDisplay"
+    private let preferredKey = "shelfPreferredDisplay"
+
+    func autoHide(on id: String) -> Bool {
+        if let saved = defaults.dictionary(forKey: modesKey)?[id] as? Bool { return saved }
+        return id == Self.builtIn || defaults.bool(forKey: "shelfAutoHideLeft")
+    }
+
+    func setAutoHide(_ value: Bool, on id: String) {
+        var modes = defaults.dictionary(forKey: modesKey) ?? [:]
+        modes[id] = value
+        defaults.set(modes, forKey: modesKey)
+    }
+
+    var preferred: String? { defaults.string(forKey: preferredKey) }
+    func prefer(_ id: String) { defaults.set(id, forKey: preferredKey) }
+
+    func destination(connected: [String], current: String?) -> String? {
+        if let preferred, connected.contains(preferred) { return preferred }
+        if let current, connected.contains(current) { return current }
+        return connected.first
     }
 }
 

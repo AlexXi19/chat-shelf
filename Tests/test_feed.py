@@ -1,11 +1,14 @@
 import datetime
 import json
 import os
+import select
+import subprocess
 import sqlite3
 import sys
 import tempfile
 import unittest
 import uuid
+from concurrent.futures import Future
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,20 +24,43 @@ class FeedTests(unittest.TestCase):
         self.home = Path(temp.name)
         self.addCleanup(feed.codex.close)
         for context in (patch.object(feed, 'HOME', self.home),
-                        patch.object(Path, 'home', return_value=self.home),
-                        patch.object(feed, 'cached_remote', None),
-                        patch.object(feed, 'cached_host', None)):
+                        patch.object(Path, 'home', return_value=self.home)):
             context.start()
             self.addCleanup(context.stop)
         self.config = self.home / 'Library/Application Support/Chat Shelf/config.json'
         self.config.parent.mkdir(parents=True)
 
+    def once(self):
+        return json.loads(next(feed.snapshots(once=True)))
+
     def test_empty_home_and_invalid_config_never_connect(self):
         with patch.object(feed.subprocess, 'run') as run:
-            self.assertEqual(feed.frame(), {'rows': [], 'notice': ''})
+            self.assertEqual(self.once(), {'rows': [], 'notice': '', 'projects': []})
             self.config.write_text('{"ssh_host":"-invalid"}')
-            self.assertIn('config.json', feed.frame()['notice'])
+            self.assertIn('config.json', self.once()['notice'])
             run.assert_not_called()
+
+    def test_projects_without_chats_are_scoped_to_their_machine(self):
+        catalog = self.home/'.gemini/config/projects'
+        catalog.mkdir(parents=True)
+        project = dict(id=str(uuid.uuid4()), name="demo")
+        (catalog/'demo.json').write_text(json.dumps(project))
+        (catalog/'broken.json').write_text('{broken')
+        entry = dict(key=project['id'], name='demo')
+        snap = feed.frame(dict(gravity=[], claude={}, projects=[entry]), 'dev', True)
+        self.assertEqual(snap['rows'], [])
+        self.assertEqual(snap['projects'], [entry, dict(entry, host='dev')])
+
+    def test_codex_ssh_catalog_is_independent_of_local_chat_history(self):
+        directory = self.home/'.codex'
+        directory.mkdir()
+        db = sqlite3.connect(directory/'.codex-global-state.sqlite')
+        db.execute("create table settings(scope, key, value)")
+        entry = dict(id='one', label='demo', remotePath='/srv/demo', hostId='remote-ssh-discovered:build-box')
+        db.execute("insert into settings values('global','remote-projects',?)", (json.dumps([entry, {}, None]),))
+        db.commit()
+        db.close()
+        self.assertEqual(feed.frame()['projects'], [dict(key='one', name='demo', host='build-box', path='/srv/demo', source='Codex')])
 
     def test_remote_disconnect_and_host_change(self):
         row = dict(key='example', title='Example', project='Test', time=1, status='Working')
@@ -42,16 +68,42 @@ class FeedTests(unittest.TestCase):
         self.config.write_text('{"ssh_host":"example-host"}')
         with patch.object(feed.subprocess, 'run') as run:
             run.return_value.stdout = payload
-            self.assertEqual(feed.frame()['rows'][0]['status'], 'Working')
+            self.assertEqual(self.once()['rows'][0]['status'], 'Working')
             self.assertEqual(run.call_args.args[0][-3:], ['example-host', 'python3', '-'])
             run.side_effect = OSError()
-            snap = feed.frame()
+            snap = self.once()
             self.assertIn('offline', snap['notice'])
-            self.assertEqual(snap['rows'][0]['status'], 'Offline')
+            self.assertEqual(snap['rows'], [])
             self.config.write_text('{"ssh_host":"another-host"}')
-            self.assertEqual(feed.frame()['rows'], [])
+            self.assertEqual(self.once()['rows'], [])
             self.config.unlink()
-            self.assertEqual(feed.frame(), {'rows': [], 'notice': ''})
+            self.assertEqual(self.once(), {'rows': [], 'notice': '', 'projects': []})
+
+    def test_slow_remote_does_not_block_local_or_publish_previous_host(self):
+        from unittest.mock import Mock
+        pool = Mock()
+        first, second = Future(), Future()
+        pool.submit.side_effect = [first, second]
+        state = feed.RemoteFeed()
+        self.assertTrue(state.update('host-a', pool))
+        self.assertFalse(state.update('host-a', pool))
+        self.assertTrue(state.update('host-b', pool))
+        first.set_result({'claude': {}, 'gravity': [], 'token': 'a' * 64})
+        state.update('host-b', pool)
+        self.assertFalse(state.online)
+        self.assertNotIn('token', state.data)
+        pool.submit.return_value = Future()
+        pool.submit.side_effect = None
+        payload = {'claude': {}, 'gravity': [], 'token': 'b' * 64}
+        second.set_result(payload)
+        self.assertTrue(state.update('host-b', pool))
+        pool.submit.assert_called_with(feed.remote_snapshot, 'host-b', 'b' * 64)
+        self.assertTrue(state.online)
+        state.future.set_exception(OSError())
+        self.assertTrue(state.update('host-b', pool))
+        self.assertFalse(state.online)
+        self.assertEqual(state.data, payload)
+        self.assertIn('offline', state.error)
 
     def test_claude_uses_message_time_and_unresolved_request(self):
         session = str(uuid.uuid4())
@@ -84,6 +136,33 @@ class FeedTests(unittest.TestCase):
             stream.write(json.dumps({'type': 'user', 'sessionId': session}) + '\n')
         self.assertIsNone(remote.registrations()[session]['request'])
 
+    def test_fast_stream_detects_local_working_and_idle(self):
+        root = self.home/'Library/Application Support/Claude/claude-code-sessions'
+        root.mkdir(parents=True)
+        (root/'local_example.json').write_text(json.dumps({'sessionId': 'example'}))
+        registry = self.home/'.claude/sessions'
+        registry.mkdir(parents=True)
+        entry = registry/'example.json'
+        def write_status(status):
+            entry.write_text(json.dumps({'sessionId': 'example', 'pid': os.getpid(), 'status': status}))
+        write_status('idle')
+        process = subprocess.Popen([sys.executable, '-B', feed.__file__], stdout=subprocess.PIPE,
+                                   env=dict(os.environ, HOME=str(self.home)))
+        try:
+            for original, expected in [('idle', 'Idle'), ('busy', 'Working'), ('idle', 'Idle')]:
+                write_status(original)
+                self.assertTrue(select.select([process.stdout], [], [], 3)[0], 'Status update timed out')
+                snapshot = json.loads(process.stdout.readline())
+                self.assertEqual(snapshot['rows'][0]['status'], expected)
+            # Desktop can record a follow-up message without changing the registration.
+            (root/'local_example.json').write_text(json.dumps({'sessionId': 'example', 'latestUserFrameAt': 4500}))
+            self.assertTrue(select.select([process.stdout], [], [], 3)[0], 'Desktop message update timed out')
+            self.assertEqual(json.loads(process.stdout.readline())['rows'][0]['time'], 4.5)
+        finally:
+            process.terminate()
+            process.wait(timeout=3)
+            process.stdout.close()
+
     def test_antigravity_skips_bad_row_and_respects_timezone(self):
         folder = self.home / '.gemini/antigravity'
         folder.mkdir(parents=True)
@@ -103,6 +182,32 @@ class FeedTests(unittest.TestCase):
         self.assertEqual((row['preview'], row['host'], row['unread']), ('A preview', 'local', True))
         self.assertAlmostEqual(row['time'], datetime.datetime.fromisoformat(
             '2025-01-02T01:04:05.123456+00:00').timestamp())
+
+    def test_codex_pending_question_matches_native_answers_by_id(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute("attach ':memory:' as hist")
+        db.execute('create table hist.thread_items(thread_id,turn_id,item_type,item_json,rollout_ordinal)')
+        def add(kind, item, ordinal, thread='chat'):
+            db.execute('insert into hist.thread_items values(?,?,?,?,?)',
+                       (thread, 'turn', kind, json.dumps(item), ordinal))
+        def pending():
+            return feed.pending_codex_question(db, 'chat', 'turn')
+        def answer(index):
+            key = json.dumps(['request_user_input_async', 'call', index], separators=(',', ':'))
+            body = json.dumps([{'questionItemId': key, 'question': 'Example', 'answer': 'Yes'}])
+            return {'content': [{'type':'text','text':'<send_user_message_question_reply>\n' + body +
+                                          '\n</send_user_message_question_reply>'}]}
+        add('agentMessage', {'text': 'Is this a question?'}, 1)
+        self.assertIsNone(pending())
+        add('agentMessage', {'delivery':'async', 'id':'call', 'questions':[{'title':'Which file?'}, {'title':'Which branch?'}]}, 2)
+        add('agentMessage', {'text':'Still working'}, 3)
+        add('userMessage', answer(0), 4, 'different-chat')
+        self.assertEqual(pending(), 'Which file?')
+        add('userMessage', answer(0), 5)
+        self.assertEqual(pending(), 'Which branch?')
+        add('userMessage', answer(1), 6)
+        self.assertIsNone(pending())
 
     def test_codex_reads_latest_turn_and_native_unread(self):
         folder = self.home / '.codex'
@@ -128,6 +233,7 @@ class FeedTests(unittest.TestCase):
             insert into thread_items values('thread','turn','agentMessage','{"text":"Example reply"}',1);
         """)
         row, = feed.frame()['rows']
+        self.assertEqual((row['projectKey'], row['project'], row['projectPath']), ('p', 'Workspace', '/example'))
         self.assertEqual((row['time'], row['status'], row['unread'], row['preview']),
                          (120, 'Turn complete', True, 'Example reply'))
 
@@ -145,6 +251,14 @@ class FeedTests(unittest.TestCase):
             with patch.object(feed.time, 'time', return_value=started + 86401):
                 self.assertEqual(feed.codex()[0]['status'], 'Last known working')
             self.assertEqual(query.call_count, 3)
+
+        history.execute("alter table thread_items add column created_at_ms")
+        activity = int((started + 10) * 1000)
+        history.execute("insert into thread_items values('thread','turn','commandExecution','{}',2,?)", (activity,))
+        history.commit()
+        updated, = feed.codex()
+        self.assertEqual(updated['time'], activity / 1000)
+        self.assertEqual((updated['workingSince'], updated['preview']), (started, 'Example reply'))
 
         # Replacing the database at the same path must drop the connection to the old inode.
         replacement = folder/'replacement.sqlite'
@@ -180,7 +294,7 @@ class FeedTests(unittest.TestCase):
         working = {'rows': [{'status': 'Working'}], 'notice': ''}
         offline = {'rows': [], 'notice': 'offline'}
         with patch.object(feed, 'frame', side_effect=[empty, empty, working, working, offline, empty]), \
-                patch.object(feed.time, 'sleep'):
+                patch.object(feed, 'activity_stamp', side_effect=range(6)), patch.object(feed.time, 'sleep'):
             snapshots = feed.snapshots()
             self.assertEqual([json.loads(next(snapshots)) for _ in range(4)],
                              [empty, working, offline, empty])

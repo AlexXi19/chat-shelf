@@ -1,9 +1,12 @@
 import datetime
+import hashlib
 import json
 import os
 import sqlite3
 import re
 import uuid
+import sys
+import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -129,6 +132,22 @@ def chat_preview(directory, sid, title, native):
         pass
     return 'Conversation preview', ''
 
+def gravity_projects():
+    # The native catalog also contains projects that have never had a chat.
+    directory = Path.home()/'.gemini/config/projects'
+    result = []
+    for path in sorted(directory.glob('*.json')):
+        try:
+            info = json.loads(path.read_bytes())
+            key = str(uuid.UUID(info['id']))
+            name = info['name']
+            if isinstance(name, str) and name.strip():
+                result.append(dict(key=key, name=name.strip()))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return result
+
+
 def gravity():
     path = Path.home()/'.gemini/antigravity/conversation_summaries.db'
     if not path.exists():
@@ -163,5 +182,32 @@ def gravity():
     finally:
         db.close()
 
+def activity_stamp(include_codex=False):
+    home = Path.home()
+    databases = [home/'.gemini/antigravity/conversation_summaries.db']
+    if include_codex:
+        databases.extend(home/'.codex'/name for name in ('state_5.sqlite', 'thread_history_1.sqlite'))
+    paths = [Path(str(db) + suffix) for db in databases for suffix in ('', '-wal')]
+    paths.extend(sorted((home/'.claude/sessions').glob('*.json')))
+    stamp = []
+    for path in paths:
+        try:
+            stat = path.stat()
+            stamp.append((str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            continue
+    return tuple(stamp)
+
+
+def snapshot_after(previous):
+    # Capture the token before reading so a write during the snapshot wakes the next request.
+    deadline = time.monotonic() + 6
+    while True:
+        token = hashlib.sha256(repr(activity_stamp()).encode()).hexdigest()
+        if token != previous or time.monotonic() >= deadline:
+            return dict(token=token, claude=registrations(), gravity=gravity(), projects=gravity_projects())
+        time.sleep(0.3)
+
+
 if __name__ == '__main__':
-    print(json.dumps(dict(claude=registrations(), gravity=gravity())))
+    print(json.dumps(snapshot_after(sys.argv[1] if len(sys.argv) > 1 else None)))

@@ -1,5 +1,20 @@
 import Foundation
 
+let shortcutSuite = "ChatShelfShortcutTests-" + UUID().uuidString
+let shortcutDefaults = UserDefaults(suiteName: shortcutSuite)!
+precondition(RecentShortcut.enabled(in: shortcutDefaults).isEmpty && LauncherShortcut.saved(in: shortcutDefaults) == nil)
+shortcutDefaults.set(true, forKey: RecentShortcut.second.preference)
+precondition(RecentShortcut.enabled(in: shortcutDefaults) == [2])
+shortcutDefaults.set(true, forKey: RecentShortcut.first.preference)
+shortcutDefaults.set(false, forKey: RecentShortcut.second.preference)
+precondition(RecentShortcut.enabled(in: shortcutDefaults) == [1])
+shortcutDefaults.removePersistentDomain(forName: shortcutSuite)
+
+let routeID = "A0B1-C2D3"
+precondition(idInURL("127.0.0.1:43343/c/a0b1-c2d3", routeID))
+precondition(idInURL("http://localhost:43343/c/A0B1-C2D3", routeID))
+precondition(!idInURL("127.0.0.1:43343/c/a0b1-c2d30", routeID))
+
 let snapshot = """
 {"rows":[
   {"app":"Claude Code","key":"child","title":"Example (fork)","project":"Workspace","status":"Needs input","time":200,"isFork":true},
@@ -39,6 +54,107 @@ MainActor.assumeIsolated {
     search.updateSource([named])
     search.beginSearch()
     precondition(search.query.isEmpty && search.results == [named])
+    search.search("/new")
+    precondition(search.newChatChoices == [.codex, .claude, .antigravity] && search.id == NewChatApp.codex.id)
+    search.step(1, in: search.results)
+    search.updateSource([])
+    precondition(search.id == NewChatApp.claude.id)
+    search.search("/new agy")
+    precondition(search.id == NewChatApp.antigravity.id)
+    search.search("/new unknown")
+    precondition(search.id == nil && search.newChatChoices == [])
+    search.step(1, in: search.results)
+    search.search("/Users")
+    precondition(search.newChatChoices == nil)
+    search.endSearch()
+    search.beginSearch()
+    precondition(search.query.isEmpty && search.newChatChoices == nil)
+    let local = Chat(app: "Claude Code", key: "first", title: "First", project: "/dev/C++ test", status: "Idle", host: nil, time: 1)
+    var remote = local
+    remote.projectHost = "dev-host"
+    remote.projectPort = 2222
+    search.updateSource([local, remote, local, titleMatch])
+    search.search("/new claude @test")
+    precondition(search.projectChoices?.count == 2)
+    search.step(1, in: [])
+    let chosen = search.id
+    search.updateSource([local, remote])
+    precondition(search.id == chosen)
+    search.search("/new claude @dev-host")
+    let ssh = search.projectChoices!.first!
+    precondition(ssh.composerURL!.absoluteString.contains("ssh_folder=/dev/C%2B%2B%20test"))
+    precondition(ssh.composerURL!.absoluteString.contains("ssh_host=dev-host") && ssh.composerURL!.absoluteString.contains("ssh_port=2222"))
+    precondition(LaunchProject(local, app: .claude)!.composerURL!.absoluteString.contains("folder=/dev/C%2B%2B%20test"))
+    var namedProject = titleMatch
+    namedProject.projectKey = "project-1"
+    namedProject.projectPath = "/repo"
+    let link = LaunchProject(namedProject, app: .codex)!.composerURL!
+    precondition(link.absoluteString.contains("path=/repo") && link.absoluteString.contains("projectId=project-1"))
+    namedProject.projectKey = "__unfiled"
+    precondition(LaunchProject(namedProject, app: .codex) == nil)
+    var ag = Chat(app: "Antigravity", key: "chat", title: "Chat", project: "/dev/demo", status: "Idle", host: "ssh", time: 2)
+    ag.projectKey = UUID().uuidString
+    let agProject = LaunchProject(ag, app: .antigravity)!
+    precondition(agProject.matchesGravityComposer(URL(string: "http://localhost/?project=" + ag.projectKey!)!))
+    precondition(!agProject.matchesGravityComposer(URL(string: "http://localhost/c/chat?project=" + ag.projectKey!)!))
+    search.updateSource([ag])
+    search.pickProject(.antigravity)
+    precondition(search.id == agProject.id && search.field.stringValue == "/new antigravity @")
+    search.search("@")
+    precondition(search.newChatChoices == NewChatApp.allCases)
+    for prefix in ["@a", "@AG", "/new @ag"] {
+        search.search(prefix)
+        precondition(search.newChatChoices == [.antigravity])
+        search.pickProject(.antigravity)
+        precondition(search.query == "@agy @" && search.id == agProject.id)
+        search.search("@agy @de")
+        search.completeProject(agProject)
+        precondition(search.field.stringValue == "@agy @demo" && search.id == agProject.id)
+    }
+    search.search("@cl")
+    precondition(search.newChatChoices == [.claude] && search.projectChoices == nil)
+    search.search("/new @agy @dem")
+    precondition(search.id == agProject.id)
+    search.updateSource([local, remote])
+    search.search("@claude @C++")
+    search.step(1, in: [])
+    let second = search.projectChoices!.first { $0.id == search.id }!
+    search.completeProject(second)
+    search.updateSource([remote, local])
+    precondition(search.query == "@claude " + (second.host == nil ? "@local" : "@remote") + " @C++ test" && search.id == second.id)
+    search.updateSource([ag])
+    let catalog = [SavedProject(key: agProject.key, name: "demo", host: nil),
+                   SavedProject(key: agProject.key, name: "demo", host: "ssh")]
+    search.updateSource([ag], catalog: catalog)
+    search.search("@agy @demo")
+    precondition(search.projectChoices?.count == 2)
+    search.setMachine(.local)
+    let localProject = search.projectChoices!.first!
+    precondition(search.query == "@agy @local @demo" && search.projectChoices?.count == 1)
+    precondition(localProject.host == nil && localProject.composerURL!.absoluteString.contains("project="))
+    search.completeProject(localProject)
+    precondition(search.projectCommand?.machine == .local)
+    search.search("@agy @demo @ssh")
+    precondition(search.projectChoices?.count == 1 && search.projectChoices?.first?.host == "ssh")
+    precondition(search.projectChoices?.first?.composerURL == nil)
+    search.updateSource([], catalog: [catalog[0]])
+    precondition(search.projectChoices == [] && search.id == nil)
+    search.setMachine(.all)
+    precondition(search.projectChoices?.first?.id == localProject.id)
+    search.updateSource([ag])
+    let remoteCode = SavedProject(key: "remote-id", name: "demo", host: "build-box", source: "Codex", path: "/srv/Dev + CI")
+    search.updateSource([ag], catalog: [remoteCode])
+    search.search("@codex @remote @demo")
+    let remoteLink = URLComponents(url: search.projectChoices!.first!.composerURL!, resolvingAgainstBaseURL: false)!
+    precondition(remoteLink.host == "settings" && remoteLink.path == "/connections/ssh/add")
+    let items = Dictionary(uniqueKeysWithValues: remoteLink.queryItems!.map { ($0.name, $0.value!) })
+    precondition(items == ["name": "build-box", "projectPath": "/srv/Dev + CI", "activate": "true", "enabled": "true"])
+    search.search("@codex @local @demo")
+    precondition(search.projectChoices == [])
+    search.search("/new agy @unknown")
+    precondition(search.projectChoices == [] && search.id == nil)
+    search.beginSearch()
+    precondition(search.projectChoices == nil && search.id == ag.id)
     selection.reset(inbox.rows)
     selection.step(1, in: inbox.rows)
     let selectedID = selection.id
@@ -47,6 +163,12 @@ MainActor.assumeIsolated {
     selection.step(-1, in: inbox.rows)
     precondition(selection.id == inbox.rows[0].id)
     precondition(workingTime(inbox.rows[0], at: Date(timeIntervalSince1970: 421)) == "Working · 2m+")
+    var asking = fixture.rows[1]
+    asking.requestText = "Which branch?"
+    precondition(asking.isWorking && asking.hasCodexQuestion && asking.attention != nil)
+    precondition(asking.threadDetail == "Which branch?")
+    asking.requestText = nil
+    precondition(asking.attention == nil && asking.isWorking)
     var exact = fixture.rows[1]
     exact.workingSince = 60
     inbox.update([exact], now: 420)
@@ -56,8 +178,18 @@ MainActor.assumeIsolated {
              status: index == 14 ? "Working" : "Idle", host: nil, time: Double(20-index))
     }
     inbox.update(many, now: 100)
+    precondition(inbox.recentTargets.map(\.key) == ["14", "0"])
+    precondition(inbox.shortcutSlot(for: many[0]) == nil)
+    inbox.registeredRecentSlots = [1]
+    precondition(inbox.shortcutSlot(for: many[14]) == 1 && inbox.shortcutSlot(for: many[2]) == nil)
+    precondition(inbox.shortcutSlot(for: many[1]) == nil && inbox.shortcutSlot(for: many[0]) == nil)
+    inbox.registeredRecentSlots.insert(2)
+    precondition(inbox.shortcutSlot(for: many[0]) == 2)
     precondition(inbox.detailedIDs == Set(inbox.rows.prefix(10).map(\.id)))
     precondition(inbox.detailedIDs.contains(many[14].id) && !inbox.detailedIDs.contains(many[9].id))
+    inbox.update(Array(many.dropLast()))
+    precondition(inbox.recentTargets.map(\.key) == ["0", "1"])
+    precondition(inbox.shortcutSlot(for: many[0]) == 1 && inbox.shortcutSlot(for: many[1]) == 2)
     precondition(many[0].threadDetail == "Codex · demo")
     var withPreview = many[0]
     withPreview.preview = "Latest reply"
@@ -83,3 +215,23 @@ precondition(ShelfPlacement.frame(manual, in: usable, fit: true, dock: true) ==
 precondition(ShelfPlacement.frame(manual, in: usable, fit: false, dock: false) == manual)
 precondition(ShelfPlacement.isAtLeftEdge(CGPoint(x:-1511,y:80),display:usable,usable:usable))
 precondition(!ShelfPlacement.isAtLeftEdge(CGPoint(x:-1501,y:80),display:usable,usable:usable))
+
+let displaySuite = "local.chatshelf.display-tests." + UUID().uuidString
+let displayDefaults = UserDefaults(suiteName: displaySuite)!
+let profiles = ShelfDisplaySettings(defaults: displayDefaults)
+let laptop = ShelfDisplaySettings.builtIn
+let monitor = "external-display-uuid"
+precondition(profiles.autoHide(on: laptop) && !profiles.autoHide(on: monitor))
+displayDefaults.set(true, forKey: "shelfAutoHideLeft")
+precondition(profiles.autoHide(on: monitor))
+profiles.setAutoHide(false, on: monitor)
+profiles.prefer(monitor)
+precondition(profiles.destination(connected: [laptop], current: monitor) == laptop)
+precondition(profiles.destination(connected: [laptop, monitor], current: laptop) == monitor)
+let restoredProfiles = ShelfDisplaySettings(defaults: displayDefaults)
+precondition(restoredProfiles.autoHide(on: laptop) && !restoredProfiles.autoHide(on: monitor))
+profiles.setAutoHide(false, on: laptop)
+precondition(!profiles.autoHide(on: laptop) && !profiles.autoHide(on: monitor))
+precondition(profiles.destination(connected: [], current: monitor) == nil)
+displayDefaults.removePersistentDomain(forName: displaySuite)
+print("Passed display preference and disconnect/reconnect checks")
