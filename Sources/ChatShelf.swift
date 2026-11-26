@@ -349,7 +349,15 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
                     }
                     url = destination
                 } else { url = source.composerURL }
-                _ = try await NSWorkspace.shared.open([url], withApplicationAt: target, configuration: configuration)
+                let app = try await NSWorkspace.shared.open([url], withApplicationAt: target, configuration: configuration)
+                if let project, source == .codex, project.host != nil, !Task.isCancelled {
+                    let duplicate = savedProjects.contains {
+                        $0.app == .codex && $0.host == project.host && $0.name == project.name && $0.key != project.key
+                    }
+                    let composer = CodexRemoteComposer(app: app, project: project, hasDuplicateNameOnHost: duplicate)
+                    let message = await composer.select()
+                    if !Task.isCancelled { feedback = message ?? "" }
+                }
             } catch {
                 if !Task.isCancelled { feedback = error.localizedDescription }
             }
@@ -852,15 +860,9 @@ struct LaunchProject: Identifiable, Hashable {
         var items: [URLQueryItem]
         switch app {
         case .codex:
-            if let host {
-                link.host = "settings"
-                link.path = "/connections/ssh/add"
-                items = [.init(name: "name", value: host), .init(name: "projectPath", value: path),
-                         .init(name: "enabled", value: "true"), .init(name: "activate", value: "true")]
-            } else {
-                items = [.init(name: "path", value: path)]
-                if key != path { items.append(.init(name: "projectId", value: key)) }
-            }
+            if host != nil { return app.composerURL }
+            items = [.init(name: "path", value: path)]
+            if key != path { items.append(.init(name: "projectId", value: key)) }
         case .claude:
             if let host {
                 items = [.init(name: "ssh_host", value: host), .init(name: "ssh_folder", value: path)]

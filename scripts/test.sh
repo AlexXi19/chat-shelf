@@ -7,5 +7,5 @@ trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/home"
 HOME="$scratch/home" /usr/bin/python3 -B -m unittest discover -s Tests -p 'test_*.py'
 (cd receipts && go test -mod=readonly ./...)
-swiftc -target "$(uname -m)-apple-macosx14.0" Sources/ChatShelf.swift Sources/WorkspaceLayout.swift Tests/main.swift -o "$scratch/model-tests"
+swiftc -target "$(uname -m)-apple-macosx14.0" Sources/ChatShelf.swift Sources/WorkspaceLayout.swift Sources/CodexRemoteComposer.swift Tests/main.swift -o "$scratch/model-tests"
 "$scratch/model-tests"
