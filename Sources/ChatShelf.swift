@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import QuartzCore
 import Carbon
 import ApplicationServices
 
@@ -594,6 +595,12 @@ struct LauncherShortcut: Codable, Equatable {
     }
 }
 
+enum GroupPageSize {
+    static let key = "shelfTasksPerGroup"
+    static let choices = [1, 3, 5, 10, 20, 50]
+    static func initial(_ preference: Int) -> Int { choices.contains(preference) ? preference : 10 }
+}
+
 struct RecentChats: View {
     @ObservedObject var store: Inbox
     @ObservedObject var selection: LauncherSelection
@@ -612,7 +619,8 @@ struct RecentChats: View {
     @AppStorage("chatShelfListMode") private var savedMode = ListMode.recents.rawValue
     @State private var expanded: Set<[String]> = []
     @State private var groupLimits: [[String]: Int] = [:]
-    @State private var workingLimit = 10
+    @AppStorage(GroupPageSize.key) private var tasksPerGroup = 10
+    @State private var extraWorking = 0
     @State private var groupCount = 10
     private var mode: ListMode { launcher ? .recents : ListMode(rawValue: savedMode) ?? .recents }
 
@@ -629,9 +637,10 @@ struct RecentChats: View {
 
     @ViewBuilder private func grouped(compact: Bool) -> some View {
         let working = store.rows.prefix(while: { $0.isWorking })
+        let workingLimit = GroupPageSize.initial(tasksPerGroup) + extraWorking
         ForEach(working.prefix(workingLimit)) { row($0, compact: compact) }
         if working.count > workingLimit {
-            more(working.count - workingLimit) { workingLimit += 10 }
+            more(working.count - workingLimit) { extraWorking += 10 }
         }
         let groups = ChatGroup.groups(Array(store.rows.dropFirst(working.count)), mode: mode)
         if !working.isEmpty && !groups.isEmpty { Divider().padding(.vertical, 5) }
@@ -652,7 +661,7 @@ struct RecentChats: View {
                 }.padding(.horizontal, 8).padding(.vertical, 6).contentShape(Rectangle())
             }.buttonStyle(.plain).help(mode == .project ? group.chats[0].project : group.title)
             if open {
-                let limit = groupLimits[group.id] ?? 10
+                let limit = groupLimits[group.id] ?? GroupPageSize.initial(tasksPerGroup)
                 ForEach(group.chats.prefix(limit)) { row($0, compact: compact) }
                 if group.chats.count > limit { more(group.chats.count - limit) { groupLimits[group.id] = limit + 10 } }
             }
@@ -676,6 +685,16 @@ struct RecentChats: View {
                             Button { savedMode = option.rawValue } label: {
                                 if mode == option { Label(option.rawValue, systemImage: "checkmark") }
                                 else { Text(option.rawValue) }
+                            }
+                        }
+                        Divider()
+                        Menu("Tasks per Group") {
+                            ForEach(GroupPageSize.choices, id: \.self) { count in
+                                Button { tasksPerGroup = count } label: {
+                                    if count == GroupPageSize.initial(tasksPerGroup) {
+                                        Label(String(count), systemImage: "checkmark")
+                                    } else { Text(String(count)) }
+                                }
                             }
                         }
                         Divider()
@@ -749,7 +768,11 @@ struct RecentChats: View {
             }
             .onChange(of: savedMode) { _, _ in
                 expanded.removeAll(); groupLimits.removeAll(); groupCount = 10
-                workingLimit = 10
+                extraWorking = 0
+            }
+            .onChange(of: tasksPerGroup) { _, _ in
+                groupLimits.removeAll()
+                extraWorking = 0
             }
             if !store.feedback.isEmpty {
                 Text(store.feedback)
@@ -845,9 +868,88 @@ final class LauncherPanel: NSPanel {
     }
 }
 
+// Animate the shelf content within its stationary window, including across direction changes.
+@MainActor final class EdgeSurface: NSView {
+    private(set) var wantsVisible = true
+    private var transitionID = 0
+    private var edgeTracking: NSTrackingArea?
+    var pointerEntered: (() -> Void)?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let edgeTracking { removeTrackingArea(edgeTracking) }
+        let tracking = NSTrackingArea(rect: .zero, options: [.activeAlways, .mouseEnteredAndExited, .inVisibleRect],
+                                      owner: self, userInfo: nil)
+        addTrackingArea(tracking)
+        edgeTracking = tracking
+    }
+
+    override func mouseEntered(with event: NSEvent) { pointerEntered?() }
+
+    init(content: NSView, frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        content.wantsLayer = true
+        content.frame = bounds
+        content.autoresizingMask = [.width, .height]
+        addSubview(content)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func present(_ visible: Bool, in panel: NSPanel, animated: Bool, reduceMotion: Bool) {
+        guard let layer else { return }
+        if visible == wantsVisible && animated && panel.isVisible == visible { return }
+        transitionID += 1
+        let id = transitionID
+        wantsVisible = visible
+        let opacity: Float = visible ? 1 : 0
+        let distance: CGFloat = reduceMotion ? 0 : -16
+        let endTransform = CATransform3DMakeTranslation(visible ? 0 : distance, 0, 0)
+        let inFlight = layer.animation(forKey: "edgeTransition") != nil
+        let current = inFlight ? (layer.presentation() ?? layer) : layer
+        let startOpacity = panel.isVisible ? current.opacity : 0
+        let startTransform = panel.isVisible ? current.sublayerTransform : CATransform3DMakeTranslation(distance, 0, 0)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.removeAnimation(forKey: "edgeTransition")
+        layer.opacity = opacity
+        layer.sublayerTransform = endTransform
+        if visible && !panel.isVisible { panel.orderFrontRegardless() }
+
+        let remaining = Double(abs(opacity - startOpacity))
+        if animated && remaining > 0.01 {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = startOpacity
+            fade.toValue = opacity
+            let slide = CABasicAnimation(keyPath: "sublayerTransform")
+            slide.fromValue = NSValue(caTransform3D: startTransform)
+            slide.toValue = NSValue(caTransform3D: endTransform)
+            let group = CAAnimationGroup()
+            group.animations = reduceMotion ? [fade] : [fade, slide]
+            group.duration = max(0.065, (reduceMotion ? 0.10 : visible ? 0.20 : 0.16) * remaining)
+            group.timingFunction = CAMediaTimingFunction(name: visible ? .easeOut : .easeInEaseOut)
+            if !visible {
+                CATransaction.setCompletionBlock { [weak self, weak panel] in
+                    Task { @MainActor in
+                        guard self?.transitionID == id else { return }
+                        panel?.orderOut(nil)
+                    }
+                }
+            }
+            layer.add(group, forKey: "edgeTransition")
+        } else if !visible {
+            panel.orderOut(nil)
+        }
+        CATransaction.commit()
+    }
+}
+
 @MainActor final class ShelfDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let store = Inbox()
     let layout = WorkspaceLayout()
+    private var edgeSurface: EdgeSurface!
     private var edgeTimer: Timer?
     private var menuDepth = 0
     private var hideAfter: TimeInterval = 0
@@ -887,7 +989,12 @@ final class LauncherPanel: NSPanel {
         panel.isReleasedWhenClosed = false
         panel.minSize = NSSize(width: 224, height: 220)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.contentView = ShelfHostingView(rootView: listView(launcher: false))
+        edgeSurface = EdgeSurface(content: ShelfHostingView(rootView: listView(launcher: false)),
+                                  frame: panel.contentRect(forFrameRect: panel.frame))
+        edgeSurface.pointerEntered = { [weak self] in
+            self?.checkEdge(at: NSEvent.mouseLocation, now: ProcessInfo.processInfo.systemUptime)
+        }
+        panel.contentView = edgeSurface
         if !panel.setFrameUsingName("ChatShelfPanel"), let screen = NSScreen.main {
             panel.setFrameTopLeftPoint(NSPoint(x: screen.visibleFrame.maxX - panel.frame.width - 8, y: screen.visibleFrame.maxY - 12))
         }
@@ -922,6 +1029,14 @@ final class LauncherPanel: NSPanel {
         heightItem?.target = self
         edgeItem = menu.addItem(withTitle: "Auto-hide at Left Edge", action: #selector(toggleAutoHide), keyEquivalent: "")
         edgeItem?.target = self
+        let counts = NSMenu(title: "Tasks per Group")
+        counts.delegate = self
+        for count in GroupPageSize.choices {
+            let choice = counts.addItem(withTitle: String(count), action: #selector(setGroupPageSize(_:)), keyEquivalent: "")
+            choice.target = self
+            choice.tag = count
+        }
+        menu.addItem(withTitle: "Tasks per Group", action: nil, keyEquivalent: "").submenu = counts
         menu.addItem(.separator())
         menu.delegate = self
         accessibilityItem = menu.addItem(withTitle: "Accessibility Settings…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
@@ -1121,36 +1236,55 @@ final class LauncherPanel: NSPanel {
         updateEdgeTimer()
         reveal()
     }
-    @objc private func menuOpened() { menuDepth += 1 }
+    @objc private func menuOpened() {
+        menuDepth += 1
+        if panel.isVisible && !edgeSurface.wantsVisible { presentShelf(true, animated: true) }
+    }
     @objc private func menuClosed() {
         menuDepth = max(0, menuDepth - 1)
-        hideAfter = ProcessInfo.processInfo.systemUptime + 0.65
+        hideAfter = ProcessInfo.processInfo.systemUptime + 0.50
     }
 
     private func updateEdgeTimer() {
         edgeTimer?.invalidate()
         edgeTimer = nil
         guard store.edgeHide else { return }
-        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkEdge(at: NSEvent.mouseLocation, now: ProcessInfo.processInfo.systemUptime) }
         }
-        timer.tolerance = 0.025
+        timer.tolerance = 0.01
         RunLoop.main.add(timer, forMode: .common)
         edgeTimer = timer
     }
     func checkEdge(at mouse: CGPoint, now: TimeInterval) {
-        guard store.edgeHide, !manualHidden, menuDepth == 0, !launcher.isVisible,
+        guard store.edgeHide, !manualHidden, menuDepth == 0, !recordingShortcut, launcher?.isVisible != true,
               !panel.inLiveResize, NSEvent.pressedMouseButtons == 0, let screen = shelfScreen else { return }
-        let atEdge = ShelfPlacement.isAtLeftEdge(mouse, display:screen.frame, usable:screen.visibleFrame)
-        if panel.isVisible {
-            if atEdge || panel.frame.insetBy(dx: -3, dy: -3).contains(mouse) { hideAfter = now + 0.65 }
-            else if now >= hideAfter { panel.orderOut(nil) }
-        } else if atEdge {
-            reveal()
+        let atEdge = ShelfPlacement.isAtLeftEdge(mouse, display: screen.frame, usable: screen.visibleFrame)
+        let inside = panel.isVisible && panel.frame.insetBy(dx: -5, dy: -5).contains(mouse)
+        if atEdge || inside {
+            hideAfter = now + 0.50
+            if !edgeSurface.wantsVisible || !panel.isVisible {
+                updatePanelFrame()
+                presentShelf(true, animated: true)
+            }
+        } else if edgeSurface.wantsVisible && panel.isVisible && now >= hideAfter {
+            presentShelf(false, animated: true)
         }
     }
 
+    private func presentShelf(_ visible: Bool, animated: Bool) {
+        edgeSurface.present(visible, in: panel, animated: animated,
+                            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    @objc private func setGroupPageSize(_ sender: NSMenuItem) {
+        UserDefaults.standard.set(GroupPageSize.initial(sender.tag), forKey: GroupPageSize.key)
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
+        for choice in menu.items where choice.action == #selector(setGroupPageSize(_:)) {
+            choice.state = choice.tag == GroupPageSize.initial(UserDefaults.standard.integer(forKey: GroupPageSize.key)) ? .on : .off
+        }
         heightItem?.state = store.fitHeight ? .on : .off
         edgeItem?.state = store.edgeHide ? .on : .off
         accessibilityItem?.state = AXIsProcessTrusted() ? .on : .off
@@ -1166,9 +1300,13 @@ final class LauncherPanel: NSPanel {
         manualHidden = false
         updatePanelFrame()
         hideAfter = ProcessInfo.processInfo.systemUptime + 1.4
+        presentShelf(true, animated: false)
         panel.orderFrontRegardless()
     }
-    @objc func hideShelf() { manualHidden = !store.edgeHide; panel.orderOut(nil) }
+    @objc func hideShelf() {
+        manualHidden = !store.edgeHide
+        presentShelf(false, animated: false)
+    }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool { reveal(); return true }
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let url = urls.last, url.scheme == "chatshelf" else { return }

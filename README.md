@@ -18,7 +18,7 @@ For regular use, quit Chat Shelf, move the built app into Applications, and laun
 
 ## Navigation
 
-- **Recents** brings chats from all three apps into one list. Use the view menu for **By app** or **By project**. Project groups stay separate across apps and hosts.
+- **Recents** brings chats from all three apps into one list. Use the view menu for **By app** or **By project**. Project groups stay separate across apps and hosts. **Tasks per Group** sets the initial number of chats in each expanded group and the working section (default 10). **Load more** adds up to ten at a time.
 - **Save Layout** in the view menu records the shelf and the front visible main window of each running harness, Feishu, and Zen across your connected displays. Choose **Load Layout** from the same menu to restore it. Save again to replace the snapshot. Load becomes available after the first save. Layouts are stored locally, and loading is always manual. Loading uses Accessibility or the installed Raycast window manager for same-display moves.
 - **Fit Screen Height** follows the usable height of the shelf’s display. Turn it off to set a custom height. **Auto-hide at Left Edge** docks the shelf to that display’s left edge. Move the pointer there to reveal it and move away to hide it. Both switches are available from the view menu and the menu bar.
 - **Control–Option–Space** is the default launcher shortcut. Choose **Set Launcher Shortcut…** from the view menu or the menu bar item to record a different global shortcut. Use ↑ or ↓ to select a chat, Return to open it, and Escape to dismiss. If the shortcut is taken, Chat Shelf tries Control–Option–Command–Space. The menu bar item also opens the launcher.
