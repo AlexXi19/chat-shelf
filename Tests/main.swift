@@ -29,7 +29,10 @@ MainActor.assumeIsolated {
     precondition(inbox.rows.map(\.key) == ["run", "child", "read"])
     precondition(inbox.rows[1].attention != nil && inbox.rows[1].displayTitle == "Example (fork)")
     let selection = LauncherSelection()
-    let search = LauncherSelection()
+    let suite = "ChatShelfRankingTests-" + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let search = LauncherSelection(defaults: defaults)
     var named = fixture.rows[0]
     named.preview = "Unrelated transcript"
     let titleMatch = Chat(app: "Codex", key: "unicode", title: "Café 字幕", project: "Demo",
@@ -55,10 +58,10 @@ MainActor.assumeIsolated {
     search.beginSearch()
     precondition(search.query.isEmpty && search.results == [named])
     search.search("/new")
-    precondition(search.newChatChoices == [.codex, .claude, .antigravity] && search.id == NewChatApp.codex.id)
+    precondition(search.newChatChoices == [.claude, .codex, .antigravity] && search.id == NewChatApp.claude.id)
     search.step(1, in: search.results)
     search.updateSource([])
-    precondition(search.id == NewChatApp.claude.id)
+    precondition(search.id == NewChatApp.codex.id)
     search.search("/new agy")
     precondition(search.id == NewChatApp.antigravity.id)
     search.search("/new unknown")
@@ -101,7 +104,7 @@ MainActor.assumeIsolated {
     search.pickProject(.antigravity)
     precondition(search.id == agProject.id && search.field.stringValue == "/new antigravity @")
     search.search("@")
-    precondition(search.newChatChoices == NewChatApp.allCases)
+    precondition(search.newChatChoices == [.antigravity, .codex, .claude])
     for prefix in ["@a", "@AG", "/new @ag"] {
         search.search(prefix)
         precondition(search.newChatChoices == [.antigravity])
@@ -151,6 +154,22 @@ MainActor.assumeIsolated {
     precondition(!CodexRemoteComposer.matchesOption(["demo", "/srv/other/demo"], name: "demo", path: "/srv/demo"))
     search.search("@codex @local @demo")
     precondition(search.projectChoices == [])
+    let localDemo = Chat(app: "Codex", key: "local", title: "Chat", project: "/work/demo", status: "Idle", host: nil, time: 10)
+    let remoteDemo = LaunchProject(remoteCode, app: .codex, recent: nil)
+    search.updateSource([localDemo], catalog: [remoteCode])
+    search.search("@codex @demo")
+    precondition(search.projectChoices?.first?.host == nil && search.projectChoices?.count == 2)
+    search.recordUse(.codex, project: remoteDemo, at: 20)
+    let reopened = LauncherSelection(defaults: defaults)
+    reopened.updateSource([localDemo], catalog: [remoteCode])
+    reopened.search("@codex @demo")
+    precondition(reopened.id == remoteDemo.id && reopened.projectChoices?.first?.id == remoteDemo.id)
+    let newer = Chat(app: "Codex", key: "local", title: "Chat", project: "/work/demo", status: "Idle", host: nil, time: 30)
+    reopened.beginSearch()
+    reopened.updateSource([newer], catalog: [remoteCode])
+    reopened.search("@codex @demo")
+    precondition(reopened.projectChoices?.first?.host == nil)
+    search.updateSource([ag])
     search.search("/new agy @unknown")
     precondition(search.projectChoices == [] && search.id == nil)
     search.beginSearch()

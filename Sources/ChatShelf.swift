@@ -252,12 +252,17 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
             }
         }
     }
+    var onChooseWorkspace: ((NewChatApp, LaunchProject?) -> Void)?
     func select(_ chat: Chat) {
+        if let app = NewChatApp(rawValue: chat.app) {
+            onChooseWorkspace?(app, LaunchProject(chat, app: app))
+        }
         opening?.cancel()
         if selected != chat.id { selected = chat.id }
         opening = Task { await open(chat) }
     }
     func startChat(in source: NewChatApp, project: LaunchProject? = nil) {
+        onChooseWorkspace?(source, project)
         opening?.cancel()
         feedback = ""
         opening = Task {
@@ -890,7 +895,42 @@ struct LaunchProject: Identifiable, Hashable {
 @MainActor final class LauncherSelection: NSObject, ObservableObject, NSTextFieldDelegate {
     @Published private(set) var results: [Chat] = []
     @Published private(set) var query = ""
-    var newChatChoices: [NewChatApp]? { NewChatApp.choices(for: query) }
+    private let defaults: UserDefaults
+    private static let usageKey = "launcherLastUsedByID"
+    private var lastUsed: [String: Double]
+    private var appActivity: [String: Double] = [:]
+    @Published private var appOrder = NewChatApp.allCases
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.lastUsed = defaults.data(forKey: Self.usageKey).flatMap {
+            try? JSONDecoder().decode([String: Double].self, from: $0)
+        } ?? [:]
+        super.init()
+        sortApps()
+    }
+
+    private func sortApps() {
+        let ordered = NewChatApp.allCases.sorted {
+            max(lastUsed[$0.id] ?? 0, appActivity[$0.rawValue] ?? 0) >
+                max(lastUsed[$1.id] ?? 0, appActivity[$1.rawValue] ?? 0)
+        }
+        if ordered != appOrder { appOrder = ordered }
+    }
+
+    func recordUse(_ app: NewChatApp, project: LaunchProject? = nil, at time: Double = Date().timeIntervalSince1970) {
+        lastUsed[app.id] = time
+        if let project { lastUsed[project.id] = time }
+        if let data = try? JSONEncoder().encode(lastUsed) { defaults.set(data, forKey: Self.usageKey) }
+        sortApps()
+        dirty = true
+        if active { refresh(preserveSelection: true) }
+    }
+
+    var newChatChoices: [NewChatApp]? {
+        guard let matches = NewChatApp.choices(for: query) else { return nil }
+        return appOrder.filter(matches.contains)
+    }
     @Published private(set) var projectChoices: [LaunchProject]? = nil
     var usesMentions: Bool { NewChatApp.mentionQuery(query) != nil }
     var projectCommand: (app: NewChatApp, filter: String, machine: ProjectMachine)? {
@@ -912,6 +952,7 @@ struct LaunchProject: Identifiable, Hashable {
     }
 
     func pickProject(_ app: NewChatApp) {
+        recordUse(app)
         replaceQuery((usesMentions ? app.mention : "/new " + app.rawValue.lowercased()) + " @")
     }
 
@@ -962,6 +1003,10 @@ struct LaunchProject: Identifiable, Hashable {
     func updateSource(_ chats: [Chat], catalog: [SavedProject] = []) {
         self.catalog = catalog
         source = chats
+        appActivity = chats.reduce(into: [:]) { times, chat in
+            times[chat.app] = max(times[chat.app] ?? 0, chat.time)
+        }
+        sortApps()
         index = nil
         dirty = true
         if active { refresh(preserveSelection: true) }
@@ -1000,9 +1045,10 @@ struct LaunchProject: Identifiable, Hashable {
     private func refresh(preserveSelection: Bool) {
         if let command = projectCommand {
             let tokens = folded(command.filter).split(whereSeparator: { $0.isWhitespace })
-            var seen = Set<String>()
+            var activity: [String: Double] = [:]
             var projects = source.sorted(by: Chat.moreRecent).compactMap { chat -> LaunchProject? in
-                guard let project = LaunchProject(chat, app: command.app), seen.insert(project.id).inserted else { return nil }
+                guard let project = LaunchProject(chat, app: command.app), activity[project.id] == nil else { return nil }
+                activity[project.id] = chat.time
                 return project
             }
             if !catalog.isEmpty {
@@ -1021,6 +1067,9 @@ struct LaunchProject: Identifiable, Hashable {
                 guard command.machine.includes(project) else { return false }
                 let text = folded(project.name + " " + project.detail)
                 return tokens.allSatisfy { text.contains($0) }
+            }.sorted {
+                max(activity[$0.id] ?? 0, lastUsed[$0.id] ?? 0) >
+                    max(activity[$1.id] ?? 0, lastUsed[$1.id] ?? 0)
             }
             if projectChoices != choices { projectChoices = choices }
             if !results.isEmpty { results = [] }
@@ -1644,6 +1693,7 @@ final class LauncherPanel: NSPanel {
         UserDefaults.standard.register(defaults: ["shelfFitScreenHeight": true, "shelfAutoHideLeft": false])
         store.fitHeight = UserDefaults.standard.bool(forKey: "shelfFitScreenHeight")
         store.hasSavedLayout = layout.hasSaved
+        store.onChooseWorkspace = { [weak self] app, project in self?.selection.recordUse(app, project: project) }
         registerLauncherShortcut()
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 314, height: 646),
                         styleMask: [.nonactivatingPanel, .resizable],
