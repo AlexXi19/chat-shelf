@@ -530,7 +530,7 @@ struct ChatRow: View {
     }
 }
 
-@MainActor final class LauncherSelection: NSObject, ObservableObject, NSSearchFieldDelegate {
+@MainActor final class LauncherSelection: NSObject, ObservableObject, NSTextFieldDelegate {
     @Published private(set) var results: [Chat] = []
     @Published private(set) var query = ""
     private static let batch = 24
@@ -540,15 +540,17 @@ struct ChatRow: View {
     private var index: [(title: String, text: String)]?
     private var dirty = true
     private var active = false
-    lazy var field: NSSearchField = {
-        let field = NSSearchField()
+    lazy var field: NSTextField = {
+        let field = NSTextField()
         field.placeholderString = "Search chats"
         field.setAccessibilityLabel("Search chats")
         field.font = .systemFont(ofSize: 16)
         field.focusRingType = .none
         field.isBordered = false
         field.drawsBackground = false
-        field.sendsSearchStringImmediately = true
+        field.isBezeled = false
+        field.usesSingleLineMode = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.delegate = self
         return field
     }()
@@ -624,8 +626,8 @@ struct ChatRow: View {
 
 private struct LauncherSearchField: NSViewRepresentable {
     let selection: LauncherSelection
-    func makeNSView(context: Context) -> NSSearchField { selection.field }
-    func updateNSView(_ field: NSSearchField, context: Context) {}
+    func makeNSView(context: Context) -> NSTextField { selection.field }
+    func updateNSView(_ field: NSTextField, context: Context) {}
 }
 
 enum ListMode: String, CaseIterable {
@@ -767,7 +769,22 @@ struct RecentChats: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: compact ? 4 : 8) {
                 if launcher {
-                    LauncherSearchField(selection: selection).frame(maxWidth: .infinity).frame(height: 28)
+                    HStack(spacing: 9) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15, weight: .medium)).foregroundStyle(.secondary)
+                            .frame(width: 18).accessibilityHidden(true)
+                        LauncherSearchField(selection: selection)
+                            .frame(maxWidth: .infinity).fixedSize(horizontal: false, vertical: true)
+                        if !selection.query.isEmpty {
+                            Button {
+                                selection.field.stringValue = ""
+                                selection.search("")
+                                selection.field.window?.makeFirstResponder(selection.field)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            }.buttonStyle(.plain).accessibilityLabel("Clear search")
+                        }
+                    }.frame(height: 28)
                 }
                 else {
                     Menu {
