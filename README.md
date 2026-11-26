@@ -2,7 +2,15 @@
 
 Chat Shelf is a small, floating macOS sidebar for conversations in Codex, Claude Code in Claude Desktop, and Antigravity. It puts working chats first and shows the latest activity, unread marks, and requests for input when the source app exposes them. Select a row to open the conversation and focus its composer. The pointer stays where you left it.
 
-## Build and run
+## Install on macOS
+
+[Download Chat Shelf for Mac](https://github.com/AlexXi19/chat-shelf/releases/latest). Choose the universal ZIP for Apple silicon or Intel, unzip it, and move **Chat Shelf.app** to Applications. Requires macOS 14 or later and the Python 3 supplied by Xcode or Apple’s Command Line Tools. If you need the command line tools, run `xcode-select --install`.
+
+The public build is ad-hoc signed and unnotarized. macOS may ask you to approve the first launch in **System Settings → Privacy & Security**. The release includes a SHA-256 checksum so you can verify the download.
+
+Open the speech-bubble icon in the menu bar to show the shelf or launcher. Global shortcuts are off until you enable them. To let Chat Shelf focus a chat’s message box, choose **Accessibility Settings…** in that menu and enable the installed app.
+
+## Build from source
 
 You need macOS 14 or later, Xcode Command Line Tools with Swift 5.9 or newer and `/usr/bin/python3`, and Go 1.23.2 or newer. Build on the Mac where you plan to run the app. Go downloads the pinned LevelDB dependencies on the first build.
 
@@ -50,6 +58,8 @@ To include remote Antigravity chats and live status for Claude Desktop sessions 
 The host needs Python 3.9 or later, noninteractive SSH authentication and a previously trusted host key. Chat Shelf runs the bundled `Collectors/remote.py` through SSH in the background. The remote reader waits for a status-file change or a six-second timeout before returning a snapshot. The script reads that account's session metadata and excerpts and returns them to the Mac. For Claude, use the same alias shown in the Desktop session. On disconnect, previously observed remote chats can remain visible with offline status. Remove the setting to return to local-only operation.
 
 ## Development and license
+
+To produce a universal release ZIP and checksum in `build/`, run `./scripts/package.sh` on a Mac with the build tools above.
 
 The native sidebar lives in `Sources/`, the Python readers in `Collectors/`, and the Claude unread helper in `receipts/`. The test suite uses synthetic chats and temporary databases. Use fictional titles and excerpts in issue reports, screenshots, and test fixtures.
 

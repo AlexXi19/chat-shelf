@@ -2,6 +2,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 if [ -n "${GOROOT:-}" ] && [ ! -d "$GOROOT" ]; then unset GOROOT; fi
+case "${1:-}" in
+    "") architectures=$(uname -m) ;;
+    --universal) architectures="arm64 x86_64" ;;
+    *) echo "Usage: $0 [--universal]" >&2; exit 2 ;;
+esac
 mkdir -p build
 stage=$(mktemp -d "$PWD/build/stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -12,8 +17,22 @@ cp Resources/Info.plist "$app/Contents/"
 cp Collectors/feed.py Collectors/remote.py "$resources/"
 cp Licenses/*.txt LICENSE "$resources/Licenses/"
 plutil -lint "$app/Contents/Info.plist"
-swiftc -O -target "$(uname -m)-apple-macosx14.0" Sources/*.swift -o "$app/Contents/MacOS/ChatShelf"
-(cd receipts && CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -o "$resources/ClaudeReceipts" .)
+for architecture in $architectures; do
+    case "$architecture" in
+        arm64) go_arch=arm64 ;;
+        x86_64) go_arch=amd64 ;;
+        *) echo "Unsupported architecture: $architecture" >&2; exit 2 ;;
+    esac
+    swiftc -O -target "$architecture-apple-macosx14.0" Sources/*.swift -o "$stage/ChatShelf-$architecture"
+    (cd receipts && GOOS=darwin GOARCH="$go_arch" CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -o "$stage/ClaudeReceipts-$architecture" .)
+done
+if [ "${1:-}" = --universal ]; then
+    lipo -create "$stage"/ChatShelf-* -output "$app/Contents/MacOS/ChatShelf"
+    lipo -create "$stage"/ClaudeReceipts-* -output "$resources/ClaudeReceipts"
+else
+    mv "$stage/ChatShelf-$architectures" "$app/Contents/MacOS/ChatShelf"
+    mv "$stage/ClaudeReceipts-$architectures" "$resources/ClaudeReceipts"
+fi
 local_signer="$HOME/Library/Application Support/Chat Shelf/signing"
 if [ -z "${CODE_SIGN_IDENTITY:-}" ] && [ -d "$local_signer" ]; then
     fingerprint=$(/usr/bin/openssl x509 -in "$local_signer/cert.pem" -noout -sha1 -fingerprint | cut -d= -f2 | tr -d :)
