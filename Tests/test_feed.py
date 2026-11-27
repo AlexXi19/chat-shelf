@@ -275,6 +275,50 @@ class FeedTests(unittest.TestCase):
         replacement.replace(folder/'state_5.sqlite')
         self.assertEqual(feed.codex()[0]['title'], 'Replacement')
 
+    def test_resumed_transcript_advances_without_a_sqlite_commit(self):
+        folder = self.home / '.codex'
+        folder.mkdir()
+        path = folder / 'rollout-example_resume.jsonl'
+        state = sqlite3.connect(folder / 'state_5.sqlite')
+        self.addCleanup(state.close)
+        state.executescript("""
+            create table threads(id, name, title, cwd, created_at, project_id, archived, thread_source, source, rollout_path);
+            create table projects(id, name);
+            create table thread_read_receipts(thread_id, first_unread_turn);
+        """)
+        state.execute("insert into threads values('chat','','Example','/tmp',100,null,0,'user','cli',?)", (str(path),))
+        state.commit()
+        history = sqlite3.connect(folder / 'thread_history_1.sqlite')
+        self.addCleanup(history.close)
+        history.executescript("""
+            create table thread_turns(thread_id,turn_id,completed_at,started_at,status,rollout_ordinal);
+            create table thread_items(thread_id,turn_id,item_type,item_json,rollout_ordinal);
+            insert into thread_turns values('chat','old',120,110,'interrupted',1);
+        """)
+        now = int(feed.time.time())
+        def event(offset, kind, turn='new', **extra):
+            when = datetime.datetime.fromtimestamp(now + offset, datetime.timezone.utc)
+            return json.dumps(dict(timestamp=when.isoformat(), type='event_msg',
+                                   payload=dict(type=kind, turn_id=turn, **extra))) + '\n'
+        path.write_text(event(0, 'task_started') + event(1, 'item_completed',
+                        item=dict(type='AgentMessage', content=[dict(type='Text', text='Checking the build')])))
+        row, = feed.codex()
+        self.assertEqual((row['status'], row['workingSince'], row['preview']), ('Working', now, 'Checking the build'))
+        before = feed.codex.rollout_stamp()
+        completion = event(3, 'task_complete', last_agent_message='Build passed')
+        with path.open('a') as stream:
+            stream.write(event(2, 'task_complete', turn='older') + completion[:-1])
+        self.assertNotEqual(feed.codex.rollout_stamp(), before)
+        self.assertEqual(feed.codex()[0]['status'], 'Working')
+        with path.open('a') as stream:
+            stream.write('\n')
+        row, = feed.codex()
+        self.assertEqual((row['status'], row['workingSince'], row['time'], row['preview']),
+                         ('Turn complete', None, now + 3, 'Build passed'))
+        history.execute("insert into thread_turns values('chat','later',?,?, 'completed',2)", (now+9, now+7))
+        history.commit()
+        self.assertEqual(feed.codex()[0]['time'], now+9)
+
     def test_receipts_follow_log_writes_compaction_and_recovery(self):
         folder = self.home/'Library/Application Support/Claude/Local Storage/leveldb'
         folder.mkdir(parents=True)

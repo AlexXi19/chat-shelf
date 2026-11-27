@@ -7,6 +7,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from codex_rollout import LiveTurn
 from usage import read_usage
 from tokens import TokenHistory
 from remote import registrations, gravity, gravity_projects, activity_stamp, opencode_history
@@ -68,7 +69,10 @@ def pending_codex_question(db, thread_id, turn_id):
     return next(iter(questions.values()), None)
 
 
-def read_codex_rows(db, now):
+def read_codex_rows(db, now, rollouts=None):
+    thread_columns = {row[1] for row in db.execute('pragma table_info(threads)')}
+    path_column = 't.rollout_path' if 'rollout_path' in thread_columns else 'null'
+    recency_column = 't.recency_at' if 'recency_at' in thread_columns else '0'
     columns = {row[1] for row in db.execute("pragma hist.table_info(thread_items)")}
     stamps = ["i." + key for key in ("completed_at_ms", "started_at_ms", "created_at_ms") if key in columns]
     message_time = "coalesce(" + ", ".join(stamps + ["0"]) + ") / 1000.0" if stamps else "0"
@@ -78,7 +82,7 @@ def read_codex_rows(db, now):
         max(coalesce(h.completed_at,0),coalesce(h.started_at,0),t.created_at,
             case when h.status='inProgress' then {latest_activity} else 0 end),
         h.status, nullif(r.first_unread_turn,'') is not null,
-        t.project_id,t.cwd,h.started_at,h.turn_id,
+        t.project_id,t.cwd,h.started_at,h.turn_id,{path_column},{recency_column},
         (select case i.item_type
             when 'agentMessage' then substr(json_extract(i.item_json,'$.text'),1,1800)
             else substr((select json_extract(part.value,'$.text') from json_each(i.item_json,'$.content') part
@@ -95,7 +99,12 @@ def read_codex_rows(db, now):
               'inProgress': 'Working'}
     projects_root = HOME/'Documents/Codex'
     result = []
-    for sid, title, folder, when, status, unread, project_id, cwd, started, turn_id, message in rows:
+    for sid, title, folder, when, status, unread, project_id, cwd, started, turn_id, path, recency, message in rows:
+        if rollouts is not None and path and path.endswith('.jsonl'):
+            # A continuation file can advance while SQLite still describes its predecessor.
+            continued = Path(path).stem.startswith('rollout-') and '_' in Path(path).stem
+            if continued or not turn_id or (recency or 0) > (when or 0):
+                rollouts[sid] = (Path(path), turn_id)
         unfiled = folder and Path(folder).parent.parent == projects_root
         label = labels.get(status, 'Unknown')
         if status == 'inProgress' and now - (when or 0) > 86400:
@@ -109,12 +118,30 @@ def read_codex_rows(db, now):
     return result
 
 
+def rollout_row(row, indexed_turn, turn, now):
+    if not turn:
+        return row
+    same = turn['id'] == indexed_turn
+    if same:
+        if row['status'] not in ('Working', 'Last known working') or turn['time'] < row['time']:
+            return row
+    elif turn['start'] < row['time']:
+        return row
+    working = turn['status'] == 'Working'
+    status = 'Last known working' if working and now - turn['time'] > 86400 else turn['status']
+    return dict(row, time=turn['time'], status=status, workingSince=turn['start'] if working else None,
+                requestText=row['requestText'] if same and working else None,
+                preview=excerpt(turn['preview']) or (row['preview'] if same else ''))
+
+
 class CodexReader:
     def __init__(self):
         self.db = None
         self.identity = None
         self.versions = None
         self.rows = []
+        self.rollouts = {}
+        self.live = {}
         self.checked_at = 0
         self.expires = float('inf')
 
@@ -125,6 +152,18 @@ class CodexReader:
         self.identity = None
         self.versions = None
         self.rows = []
+        self.rollouts.clear()
+        self.live.clear()
+
+    def rollout_stamp(self):
+        stamps = {}
+        for path, _ in self.rollouts.values():
+            try:
+                stat = path.stat()
+                stamps[path] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            except OSError:
+                stamps[path] = None
+        return stamps
 
     def __call__(self):
         folder = HOME/'.codex'
@@ -150,12 +189,27 @@ class CodexReader:
                         self.db.execute('pragma hist.data_version').fetchone()[0])
             now = time.time()
             if versions != self.versions or not self.checked_at <= now <= self.expires:
-                self.rows = read_codex_rows(self.db, now)
+                rollouts = {}
+                self.rows = read_codex_rows(self.db, now, rollouts)
+                self.rollouts = rollouts
+                self.live = {path: self.live[path] if path in self.live else LiveTurn()
+                             for path, _ in rollouts.values()}
                 self.expires = min((row['time'] + 86400 for row in self.rows
                                     if row['status'] == 'Working'), default=float('inf'))
                 self.versions = versions
             self.checked_at = now
-            return self.rows
+            if not self.rollouts:
+                return self.rows
+            stamps = self.rollout_stamp()
+            result = []
+            for row in self.rows:
+                source = self.rollouts.get(row['key'])
+                if source:
+                    path, indexed_turn = source
+                    turn = self.live[path].read(path, stamps[path])
+                    row = rollout_row(row, indexed_turn, turn, now)
+                result.append(row)
+            return result
         except (OSError, sqlite3.Error):
             self.close()
             raise
@@ -457,7 +511,7 @@ def snapshots(once=False):
             if usage_job is None and time.monotonic() >= next_usage:
                 usage_job = pool.submit(read_usage, HOME)
                 next_usage = time.monotonic() + 60
-            stamp = (config_error, activity_stamp(include_codex=True), claude_metadata_stamp())
+            stamp = (config_error, activity_stamp(include_codex=True), codex.rollout_stamp(), claude_metadata_stamp())
             if changed or stamp != last_stamp or time.monotonic() >= next_full:
                 current = frame(remote.data, host, remote.online, config_error or remote.error)
                 if usage:
