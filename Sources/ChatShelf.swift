@@ -78,6 +78,7 @@ struct Snapshot: Decodable {
     let notice: String
     let projects: [SavedProject]?
     let usage: [String: PlanReading]?
+    let weeklyTokens: WeeklyTokens?
 }
 
 func attribute(_ el: AXUIElement, _ name: String) -> AnyObject? {
@@ -185,6 +186,7 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
 @MainActor final class Inbox: ObservableObject {
     let newChatStarted = PassthroughSubject<Void, Never>()
     @Published var rows:[Chat] = []
+    @Published var weeklyTokens: WeeklyTokens?
     @Published var planUsage: [String: PlanReading] = [:]
     @Published var savedProjects: [SavedProject] = []
     @Published var notice = "Loading conversations…"
@@ -247,6 +249,7 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
                         if self.savedProjects != projects { self.savedProjects = projects }
                         let usage = snapshot.usage ?? [:]
                         if self.planUsage != usage { self.planUsage = usage }
+                        if self.weeklyTokens != snapshot.weeklyTokens { self.weeklyTokens = snapshot.weeklyTokens }
                         self.update(snapshot.rows)
                         if self.notice != snapshot.notice { self.notice = snapshot.notice }
                     }
@@ -1402,16 +1405,16 @@ struct RecentChats: View {
                     } label: {
                         Image(systemName: "gearshape")
                             .font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary)
-                            .frame(width: 28, height: 24).contentShape(Rectangle())
+                            .frame(width: compact ? 20 : 28, height: 24).contentShape(Rectangle())
                     }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                      .accessibilityLabel("Settings").help("Settings")
                 }
                 if !launcher {
                     ZStack {
                         WindowDragRegion().accessibilityHidden(true)
-                        PlanUsageBar(readings: store.planUsage)
+                        PlanUsageBar(readings: store.planUsage, weekly: store.weeklyTokens, compact: compact)
                     }
-                    .frame(maxWidth: .infinity).frame(height: 22)
+                    .frame(minWidth: 0, maxWidth: .infinity).frame(height: 22)
                     Menu {
                         ForEach(ListMode.allCases, id: \.self) { option in
                             Button { savedMode = option.rawValue } label: {
@@ -1422,14 +1425,14 @@ struct RecentChats: View {
                     } label: {
                         Image(systemName: "line.3.horizontal.decrease")
                             .font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary)
-                            .frame(width: 28, height: 24).contentShape(Rectangle())
+                            .frame(width: compact ? 20 : 28, height: 24).contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .accessibilityLabel("Group chats").accessibilityValue(mode.rawValue)
                     .help("Group chats · " + mode.rawValue)
                 }
             }
-            .padding(.horizontal, compact ? 9 : 14).padding(.top, launcher ? 14 : 10).padding(.bottom, 8)
+            .padding(.horizontal, compact && !launcher ? 5 : (compact ? 9 : 14)).padding(.top, launcher ? 14 : 10).padding(.bottom, 8)
 
             if !store.notice.isEmpty {
                 Text(store.notice)

@@ -8,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from usage import read_usage
+from tokens import TokenHistory
 from remote import registrations, gravity, gravity_projects, activity_stamp
 
 HOME = Path.home()
@@ -396,7 +397,12 @@ def snapshots(once=False):
     usage = {}
     usage_job = None
     next_usage = 0
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    history = TokenHistory()
+    weekly = None
+    weekly_job = None
+    weekly_host = None
+    next_weekly = 0
+    with ThreadPoolExecutor(max_workers=3) as pool:
         while True:
             try:
                 host = configured_host()
@@ -412,12 +418,28 @@ def snapshots(once=False):
                     except (OSError, ValueError, subprocess.SubprocessError):
                         remote.error = host + ' offline'
                 current = frame(remote.data, host, remote.online, config_error or remote.error)
+                current['weeklyTokens'] = history.read(HOME, host)
                 usage = read_usage(HOME)
                 if usage:
                     current['usage'] = usage
                 yield json.dumps(current, separators=(',', ':'))
                 return
             changed = remote.update(host, pool)
+            if host != weekly_host:
+                weekly_host, weekly, next_weekly = host, None, 0
+                changed = True
+            if weekly_job is not None and weekly_job.done():
+                if job_host == weekly_host:
+                    try:
+                        weekly = weekly_job.result()
+                    except (OSError, ValueError, TypeError):
+                        next_weekly = time.monotonic() + 60
+                    changed = True
+                weekly_job = None
+            if weekly_job is None and time.monotonic() >= next_weekly:
+                job_host = host
+                weekly_job = pool.submit(history.read, HOME, host)
+                next_weekly = time.monotonic() + 600
             if usage_job is not None and usage_job.done():
                 usage = usage_job.result()
                 usage_job = None
@@ -430,6 +452,8 @@ def snapshots(once=False):
                 current = frame(remote.data, host, remote.online, config_error or remote.error)
                 if usage:
                     current['usage'] = usage
+                if weekly is not None:
+                    current['weeklyTokens'] = weekly
                 last_stamp = stamp
                 next_full = time.monotonic() + FULL_REFRESH
                 if current != previous:

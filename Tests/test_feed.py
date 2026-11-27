@@ -35,7 +35,9 @@ class FeedTests(unittest.TestCase):
 
     def test_empty_home_and_invalid_config_never_connect(self):
         with patch.object(feed.subprocess, 'run') as run:
-            self.assertEqual(self.once(), {'rows': [], 'notice': '', 'projects': []})
+            snapshot = self.once()
+            self.assertEqual(sum(snapshot.pop('weeklyTokens')['totals'].values()), 0)
+            self.assertEqual(snapshot, {'rows': [], 'notice': '', 'projects': []})
             self.config.write_text('{"ssh_host":"-invalid"}')
             self.assertIn('config.json', self.once()['notice'])
             run.assert_not_called()
@@ -77,7 +79,9 @@ class FeedTests(unittest.TestCase):
             self.config.write_text('{"ssh_host":"another-host"}')
             self.assertEqual(self.once()['rows'], [])
             self.config.unlink()
-            self.assertEqual(self.once(), {'rows': [], 'notice': '', 'projects': []})
+            snapshot = self.once()
+            self.assertEqual(sum(snapshot.pop('weeklyTokens')['totals'].values()), 0)
+            self.assertEqual(snapshot, {'rows': [], 'notice': '', 'projects': []})
 
     def test_slow_remote_does_not_block_local_or_publish_previous_host(self):
         from unittest.mock import Mock
@@ -294,7 +298,8 @@ class FeedTests(unittest.TestCase):
         working = {'rows': [{'status': 'Working'}], 'notice': ''}
         offline = {'rows': [], 'notice': 'offline'}
         with patch.object(feed, 'frame', side_effect=[empty, empty, working, working, offline, empty]), \
-                patch.object(feed, 'activity_stamp', side_effect=range(6)), patch.object(feed.time, 'sleep'):
+                patch.object(feed, 'activity_stamp', side_effect=range(6)), patch.object(feed.time, 'sleep'), \
+                patch.object(feed.TokenHistory, 'read', return_value=None):
             snapshots = feed.snapshots()
             self.assertEqual([json.loads(next(snapshots)) for _ in range(4)],
                              [empty, working, offline, empty])

@@ -57,8 +57,24 @@ private struct QuotaTrack: View {
     }
 }
 
+struct WeeklyTokens: Decodable, Equatable {
+    let observed: Double
+    let totals: [String: Int64]
+    let cached: Int64
+    let partial: [String]
+    var total: Int64 { totals.values.reduce(0, +) }
+    var badge: String {
+        if total == 0 && !partial.isEmpty { return "—" }
+        let count = total.formatted(.number.notation(.compactName).precision(.significantDigits(1...3)))
+        return partial.isEmpty ? count : "≥" + count
+    }
+}
+
 struct PlanUsageBar: View {
     let readings: [String: PlanReading]
+    var weekly: WeeklyTokens? = nil
+    var compact = false
+    @State private var showingWeekly = false
     @State private var expanded: NewChatApp?
     @Environment(\.colorScheme) private var scheme
 
@@ -70,7 +86,7 @@ struct PlanUsageBar: View {
         }
     }
 
-    private func summary(_ app: NewChatApp, now: Date) -> some View {
+    private func summary(_ app: NewChatApp, now: Date, tight: Bool) -> some View {
         let reading = readings[app.rawValue]
         let quota = reading?.summaryWindow(for: app, at: now)
         let age = reading?.ageLabel(at: now)
@@ -80,15 +96,15 @@ struct PlanUsageBar: View {
                       countdown.map { "Resets in " + $0 }, age.map { "Updated " + $0 + " ago" }]
             .compactMap { $0 }.joined(separator: " · ")
         return Button { expanded = app } label: {
-            HStack(spacing: 2) {
+            HStack(spacing: tight ? 1 : 2) {
                 if let icon = SourceIcons.icons[app.bundle] {
-                    Image(nsImage: icon).resizable().frame(width: 12, height: 12)
+                    Image(nsImage: icon).resizable().frame(width: tight ? 10 : 12, height: tight ? 10 : 12)
                 } else {
                     Text(String(app.rawValue.prefix(1))).font(.system(size: 10, weight: .bold))
                         .foregroundStyle(tint(app))
                 }
-                Text(verbatim: value).font(.system(size: 10, weight: .medium)).monospacedDigit()
-            }.fixedSize().padding(.horizontal, 1).frame(height: 22)
+                Text(verbatim: value).font(.system(size: tight ? 9.5 : 10, weight: .medium)).monospacedDigit()
+            }.fixedSize().padding(.horizontal, tight ? 0 : 1).frame(height: 22)
              .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -125,12 +141,60 @@ struct PlanUsageBar: View {
         }
     }
 
+    private var tokenButton: some View {
+        Button { showingWeekly = true } label: {
+            let period = Text("7d").font(.system(size: compact ? 8 : 10)).foregroundStyle(.secondary)
+            let amount = Text(verbatim: weekly?.badge ?? "…").font(.system(size: 10, weight: .semibold)).monospacedDigit()
+            Group {
+                if compact { VStack(spacing: 0) { period; amount } }
+                else { HStack(spacing: 3) { period; amount } }
+            }.fixedSize().frame(height: 22).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Tokens used in the last 7 days")
+        .accessibilityLabel("Tokens used in the last seven days")
+        .accessibilityValue(weekly?.badge ?? "Calculating")
+        .popover(isPresented: $showingWeekly) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Tokens · Last 7 days").font(.headline)
+                if let weekly {
+                    Text(weekly.total.formatted()).font(.title2.weight(.semibold)).monospacedDigit()
+                    ForEach(NewChatApp.allCases) { app in
+                        HStack {
+                            Text(app.rawValue)
+                            Spacer()
+                            Text((weekly.totals[app.rawValue] ?? 0).formatted()).monospacedDigit()
+                        }
+                    }
+                    Divider()
+                    if weekly.total > 0 {
+                        let fraction = Double(weekly.cached) / Double(weekly.total)
+                        Text(fraction.formatted(.percent.precision(.fractionLength(1))) + " cached input")
+                    }
+                    if !weekly.partial.isEmpty {
+                        Text("Incomplete history · " + weekly.partial.joined(separator: ", "))
+                    }
+                    Text("Updated " + Date(timeIntervalSince1970: weekly.observed).formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption).foregroundStyle(.secondary)
+                } else { Text("Counting recorded usage…").foregroundStyle(.secondary) }
+            }.font(.callout).padding(16).frame(width: 252)
+        }
+    }
+
+    private func toolbar(at now: Date, tight: Bool) -> some View {
+        HStack(spacing: tight ? 1 : (compact ? 2 : 5)) {
+            ForEach(NewChatApp.allCases) { app in summary(app, now: now, tight: tight) }
+            Rectangle().fill(.secondary.opacity(0.3)).frame(width: 1, height: 12)
+            tokenButton
+        }.fixedSize()
+    }
+
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
-            HStack(spacing: 4) {
-                ForEach(NewChatApp.allCases) { app in summary(app, now: context.date) }
+            ViewThatFits(in: .horizontal) {
+                toolbar(at: context.date, tight: false)
+                toolbar(at: context.date, tight: true)
             }
         }
-        .fixedSize()
     }
 }

@@ -60,6 +60,8 @@ The toolbar shows a remaining percentage beside each app icon. Antigravity uses 
 
 Chat Shelf checks once a minute on this Mac. Codex usage comes from rate-limit events in recent local sessions, Claude usage from Claude Desktop’s saved plan history, and Antigravity usage from the running local app’s quota service. Claude can show an older reading until Desktop records another sample.
 
+The **7d** figure in the same toolbar counts recorded tokens over the last 168 hours, including cached input. Click it for the exact total, per-app counts, cache share, and refresh time. Chat Shelf refreshes this figure every ten minutes and reuses unchanged files. It merges matching records from this Mac and the configured SSH host. A ≥ prefix marks partial coverage. The SSH reader sends only file signatures, hashed record IDs, timestamps, and counters.
+
 ### Optional SSH workspace
 
 To include remote Antigravity chats and live status for Claude Desktop sessions associated with a remote host, put the following in `~/Library/Application Support/Chat Shelf/config.json`. Create the directory if needed and replace the example alias with one from your own SSH config.
