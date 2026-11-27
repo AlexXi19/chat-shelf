@@ -57,6 +57,12 @@ The default feed stays on your Mac. Chat Shelf checks for changes to local statu
 
 You can use any subset of the apps. An empty first launch shows **No recent chats**. These readers depend on the source apps' on-disk formats and window structure. If a source app update breaks an integration, the other readers continue independently. A chat's project may need to be open in Antigravity before Chat Shelf can focus it.
 
+### Local activity
+
+Open **Activity…** from the shelf gear or menu bar and turn on **Record on this Mac**. The seven-day chart counts chat selections, with breakdowns by app and by click or shortcut. Launcher opens and new-chat requests have their own totals. A selection counts once when you choose the chat, even if its app fails to open.
+
+Recording is off by default. Daily counts stay in the app’s preferences on this Mac. Turning recording off pauses it, and **Clear history…** erases the counts. Chat titles, messages, search queries, and workspace paths are never recorded in activity history.
+
 ### Plan usage
 
 The toolbar shows a remaining percentage beside each app icon. Antigravity uses the lowest remaining seven-day allowance across its model groups. Codex and Claude use their most constrained current window. Hover over a percentage for the window, reset countdown, and age of older readings. Click for all reported limits and their reset times. A dash means the selected window has no current reading.

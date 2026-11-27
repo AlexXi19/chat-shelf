@@ -292,3 +292,29 @@ precondition(ocURL.host == "new-session" && ocURL.absoluteString.contains("%2B")
 precondition(URLComponents(url: ocURL, resolvingAgainstBaseURL: false)?.queryItems?.first?.value == ocDirectory)
 precondition(OpenCode.terminalCommand(directory: ocDirectory, session: "ses_demo", host: "-bad", localCLI: nil) == nil)
 precondition(OpenCode.terminalCommand(directory: ocDirectory, session: "ses_demo", host: nil, localCLI: "/bin/opencode")!.hasSuffix("'--session' 'ses_demo'"))
+
+MainActor.assumeIsolated {
+    let suite = "ChatShelfActivityTests-" + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let log = ShelfActivity(defaults: defaults)
+    log.record(.openLauncher)
+    precondition(!log.enabled && log.counts.isEmpty)
+    log.setEnabled(true)
+    let old = Calendar.current.date(byAdding: .day, value: -8, to: Date())!
+    log.record(.selectChat, app: .claude, source: .shelf, now: old)
+    log.record(.selectChat, app: .codex, source: .launcherNumber(2))
+    log.record(.selectChat, app: .codex, source: .launcherNumber(2))
+    log.record(.selectChat, app: .codex, source: .recentShortcut(2))
+    log.record(.requestNewChat, app: .opencode)
+    log.record(.openLauncher)
+    precondition(log.counts.count == 4 && log.counts.first?.count == 2)
+    let reopened = ShelfActivity(defaults: defaults)
+    precondition(reopened.enabled && reopened.counts == log.counts)
+    reopened.setEnabled(false)
+    reopened.record(.openLauncher)
+    precondition(reopened.counts == log.counts)
+    reopened.clear()
+    precondition(ShelfActivity(defaults: defaults).counts.isEmpty)
+}
+print("Passed opt-in, aggregation, retention and deletion checks")

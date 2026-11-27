@@ -261,7 +261,8 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
         }
     }
     var onChooseWorkspace: ((NewChatApp, LaunchProject?) -> Void)?
-    func select(_ chat: Chat) {
+    func select(_ chat: Chat, via source: ShelfInteraction) {
+        ShelfActivity.shared.record(.selectChat, app: NewChatApp(rawValue: chat.app), source: source)
         if let app = NewChatApp(rawValue: chat.app) {
             onChooseWorkspace?(app, LaunchProject(chat, app: app))
         }
@@ -270,6 +271,7 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
         opening = Task { await open(chat) }
     }
     func startChat(in source: NewChatApp, project: LaunchProject? = nil) {
+        ShelfActivity.shared.record(.requestNewChat, app: source)
         onChooseWorkspace?(source, project)
         opening?.cancel()
         feedback = ""
@@ -1275,6 +1277,7 @@ struct RecentChats: View {
     @ObservedObject var selection: LauncherSelection
     let launcher: Bool
     let openLauncher: () -> Void
+    let openActivity: () -> Void
     let editShortcut: () -> Void
     let setRecentShortcut: (RecentShortcut, Bool) -> Void
     let choose: (Chat) -> Void
@@ -1383,6 +1386,7 @@ struct RecentChats: View {
                             }
                         }
                         Divider()
+                        Button("Activity…", action: openActivity)
                         Button(store.launcherMenuTitle, action: openLauncher)
                         Button("Set Launcher Shortcut…", action: editShortcut)
                         Menu("Recent Chat Shortcuts") {
@@ -1860,6 +1864,7 @@ final class LauncherPanel: NSPanel {
 @MainActor final class ShelfDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let store = Inbox()
     let layout = WorkspaceLayout()
+    private var activityWindow: NSWindow?
     private var edgeSurface: EdgeSurface!
     private var edgeTimer: Timer?
     private var menuDepth = 0
@@ -1937,7 +1942,7 @@ final class LauncherPanel: NSPanel {
         launcher.initialFirstResponder = selection.field
         launcher.handleSlot = { [weak self] slot in
             guard let self, self.selection.selectSlot(slot) else { return false }
-            return self.launcherKey(UInt16(kVK_Return))
+            return self.launcherKey(UInt16(kVK_Return), via: .launcherNumber(slot))
         }
         launcher.handleKey = { [weak self] key in self?.launcherKey(key) ?? false }
 
@@ -1975,6 +1980,7 @@ final class LauncherPanel: NSPanel {
         menu.addItem(withTitle: "Tasks per Group", action: nil, keyEquivalent: "").submenu = counts
         menu.addItem(.separator())
         menu.delegate = self
+        menu.addItem(withTitle: "Activity…", action: #selector(showActivity), keyEquivalent: "").target = self
         accessibilityItem = menu.addItem(withTitle: "Accessibility Settings…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
         accessibilityItem?.target = self
         menu.addItem(withTitle: "Quit Chat Shelf", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
@@ -1987,17 +1993,35 @@ final class LauncherPanel: NSPanel {
     func listView(launcher: Bool) -> RecentChats {
         RecentChats(store: store, selection: selection, launcher: launcher,
                     openLauncher: { [weak self] in self?.toggleLauncher() },
+                    openActivity: { [weak self] in self?.showActivity() },
                     editShortcut: { [weak self] in self?.setLauncherShortcut() },
                     setRecentShortcut: { [weak self] shortcut, enabled in self?.setRecentShortcut(shortcut, enabled: enabled) },
                     choose: { [weak self] chat in
                         guard let self else { return }
                         if launcher { self.launcher.orderOut(nil) }
-                        self.store.select(chat)
+                        self.store.select(chat, via: launcher ? .launcherClick : .shelf)
                     }, newChat: { [weak self] app, project in self?.launchNewChat(app, project: project) }, saveLayout: { [weak self] in self?.saveLayout() },
                     loadLayout: { [weak self] in self?.loadLayout() },
                     setWidth: { [weak self] in self?.setShelfWidth($0) },
                     toggleHeight: { [weak self] in self?.toggleFitHeight() },
                     setDisplayAutoHide: { [weak self] id, enabled in self?.setDisplayAutoHide(enabled, on: id) })
+    }
+
+    @objc func showActivity() {
+        ShelfActivity.shared.prune()
+        if activityWindow == nil {
+            let view = ScrollView { ShelfActivityView(activity: .shared) }
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 470, height: 415),
+                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.title = "Activity"
+            window.minSize = NSSize(width: 405, height: 320)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: view)
+            window.center()
+            activityWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        activityWindow?.makeKeyAndOrderFront(nil)
     }
 
     func saveLayout() {
@@ -2033,7 +2057,7 @@ final class LauncherPanel: NSPanel {
                     if !delegate.recordingShortcut, delegate.store.registeredRecentSlots.contains(slot),
                        delegate.store.recentTargets.indices.contains(slot - 1) {
                         delegate.launcher?.orderOut(nil)
-                        delegate.store.select(delegate.store.recentTargets[slot - 1])
+                        delegate.store.select(delegate.store.recentTargets[slot - 1], via: .recentShortcut(slot))
                     }
                 } else if delegate.hotKey != nil, delegate.hotkeyID == id.id {
                     if delegate.recordingShortcut { NSApp.stopModal() }
@@ -2157,7 +2181,7 @@ final class LauncherPanel: NSPanel {
         store.startChat(in: app, project: project)
     }
 
-    func launcherKey(_ key: UInt16) -> Bool {
+    func launcherKey(_ key: UInt16, via source: ShelfInteraction = .launcherReturn) -> Bool {
         switch Int(key) {
         case kVK_DownArrow: selection.step(1, in: selection.results)
         case kVK_UpArrow: selection.step(-1, in: selection.results)
@@ -2181,7 +2205,7 @@ final class LauncherPanel: NSPanel {
                 return true
             }
             guard let chat = selection.results.first(where: { $0.id == selection.id }) else { return true }
-            launcher.orderOut(nil); store.select(chat)
+            launcher.orderOut(nil); store.select(chat, via: source)
         case kVK_Escape: dismissLauncher()
         default: return false
         }
@@ -2191,6 +2215,7 @@ final class LauncherPanel: NSPanel {
     @objc func toggleLauncher() {
         if launcher.isVisible && launcher.isKeyWindow { dismissLauncher(); return }
         previousApp = NSWorkspace.shared.frontmostApplication
+        ShelfActivity.shared.record(.openLauncher)
         selection.beginSearch()
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         if let area = screen?.visibleFrame {
@@ -2380,7 +2405,7 @@ final class LauncherPanel: NSPanel {
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let url = urls.last, url.scheme == "chatshelf" else { return }
         if url.host == "launcher" { toggleLauncher(); return }
-        if url.host == "open", let chat = store.rows.first(where: { $0.key == url.lastPathComponent }) { store.select(chat) }
+        if url.host == "open", let chat = store.rows.first(where: { $0.key == url.lastPathComponent }) { store.select(chat, via: .link) }
     }
     func applicationWillTerminate(_ n: Notification) {
         edgeTimer?.invalidate()
