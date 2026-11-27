@@ -28,7 +28,7 @@ For regular use, quit Chat Shelf, move the built app into Applications, and laun
 
 ## Navigation
 
-- **Recents** brings chats from all three apps into one list. Use the three-line **Group chats** button at the top right to switch to **By app** or **By project**. Project groups stay separate across apps and hosts. **Tasks per Group** sets the initial number of chats in each expanded group and the working section (default 10). **Load more** adds up to ten at a time.
+- **Recents** brings chats from your connected apps into one list. Use the three-line **Group chats** button at the top right to switch to **By app** or **By project**. Project groups stay separate across apps and hosts. **Tasks per Group** sets the initial number of chats in each expanded group and the working section (default 10). **Load more** adds up to ten at a time.
 - **Save Layout** in the view menu records the shelf and the front visible main window of each running harness, Feishu, and Zen across your connected displays. Choose **Load Layout** from the same menu to restore it. Save again to replace the snapshot. Load becomes available after the first save. Layouts are stored locally, and loading is always manual. Loading uses Accessibility or the installed Raycast window manager for same-display moves.
 - Choose **Settings (gear) → Shelf Width** for a preset or drag a side edge for a custom width. The shelf remembers its frame. The scrollbar fades after scrolling stops. The shelf follows new activity while at the top and holds your reading position when you scroll down. Starting a new chat from the launcher returns the shelf to the top.
 - **Fit Screen Height** follows the usable height of the shelf’s display. Turn it off to set a custom height. **Auto-hide at Left Edge** docks the shelf to that display’s left edge. Move the pointer there to reveal it and move away to hide it. Choose **Settings → Display Behavior** to set visibility for each display. The built-in display defaults to auto-hide. Disconnecting the preferred display moves the shelf to an available screen, and reconnecting it brings the shelf back. The menu bar’s auto-hide switch applies to the shelf’s current display.
@@ -65,7 +65,7 @@ Chat Shelf checks once a minute on this Mac. Codex usage comes from rate-limit e
 
 OpenCode contributes its recorded input, output, reasoning, and cached tokens to the weekly breakdown. When OpenCode Desktop reports a Go allowance or Console budget, its remaining percentage also appears in the toolbar.
 
-The **7d** figure in the same toolbar counts recorded tokens over the last 168 hours, including cached input. Click it for the exact total, per-app counts, cache share, and refresh time. Chat Shelf refreshes this figure every ten minutes and reuses unchanged files. It merges matching records from this Mac and the configured SSH host. A ≥ prefix marks partial coverage. The SSH reader sends only file signatures, hashed record IDs, timestamps, and counters.
+The **7d** figure in the same toolbar counts recorded tokens over the last 168 hours, including cached input. Click it for the exact total, per-app counts, cache share, and refresh time. Chat Shelf refreshes this figure every ten minutes and reuses unchanged files. It merges matching records from this Mac and the configured SSH host. A ≥ prefix marks partial coverage. For the token breakdown, the SSH reader sends only file signatures, hashed record IDs, timestamps, and counters.
 
 ### Optional SSH workspace
 
