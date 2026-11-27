@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 WEEK = 7 * 86400
-APPS = ('Codex', 'Claude Code', 'Antigravity')
+APPS = ('Codex', 'Claude Code', 'Antigravity', 'OpenCode')
 CLAUDE_COUNTS = ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens')
 
 
@@ -176,22 +176,49 @@ def gravity_tokens(path, since):
     return events
 
 
+def opencode_tokens(path, since):
+    uri = path.as_uri() + '?mode=ro'
+    if not Path(str(path) + '-wal').exists():
+        uri += '&immutable=1'
+    db = sqlite3.connect(uri, uri=True, timeout=.3)
+    events = {}
+    try:
+        db.execute('begin')
+        tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
+        for table in ('message', 'session_message'):
+            if table not in tables:
+                continue
+            role = "type" if table == 'session_message' else "json_extract(data,'$.role')"
+            for mid, created, raw in db.execute(f"""select id,time_created,json_extract(data,'$.tokens')
+                    from {table} where time_created>=? and {role}='assistant'
+                    and json_type(data,'$.tokens')='object'""", (int(since * 1000),)):
+                usage = json.loads(raw)
+                cache = usage.get('cache') or {}
+                cached = cache.get('read') or 0
+                parts = [usage.get(k) or 0 for k in ('input', 'output', 'reasoning')] + [cached, cache.get('write') or 0]
+                if all(type(n) == int and n >= 0 for n in parts):
+                    record(events, mid, created / 1000, sum(parts), cached, since)
+    finally:
+        db.close()
+    return events
+
+
 def scan(home, end, known):
     files, updates = {}, {}
     partial = False
-    sources = [('Codex', '.codex/sessions', '*.jsonl'), ('Codex', '.codex/archived_sessions', '*.jsonl'),
+    sources = [('OpenCode', '.local/share/opencode', 'opencode.db'), ('Codex', '.codex/sessions', '*.jsonl'), ('Codex', '.codex/archived_sessions', '*.jsonl'),
                ('Claude Code', '.claude/projects', '*.jsonl'),
                ('Antigravity', '.gemini/antigravity/conversations', '*.db'),
                ('Antigravity', '.gemini/antigravity-ide/conversations', '*.db')]
     for app, folder, pattern in sources:
-        for path in (home / folder).rglob(pattern):
+        for path in ((home / folder).glob(pattern) if app == 'OpenCode' else (home / folder).rglob(pattern)):
             key = digest(str(path.relative_to(home)))
             try:
                 stat = path.stat()
                 signature = [stat.st_ino, stat.st_size, stat.st_mtime_ns]
                 modified = stat.st_mtime
                 wal = Path(str(path) + '-wal')
-                if app == 'Antigravity' and wal.exists():
+                if app in ('Antigravity', 'OpenCode') and wal.exists():
                     stat = wal.stat()
                     modified = max(modified, stat.st_mtime)
                     signature.extend([stat.st_ino, stat.st_size, stat.st_mtime_ns])
@@ -200,7 +227,12 @@ def scan(home, end, known):
                 files[key] = signature
                 if known.get(key) == signature:
                     continue
-                rows = gravity_tokens(path, end - WEEK) if app == 'Antigravity' else transcript(path, app, end - WEEK)
+                if app == 'OpenCode':
+                    rows = opencode_tokens(path, end - WEEK)
+                elif app == 'Antigravity':
+                    rows = gravity_tokens(path, end - WEEK)
+                else:
+                    rows = transcript(path, app, end - WEEK)
                 updates[key] = [app, rows]
             except (OSError, sqlite3.Error, TypeError, ValueError, KeyError, IndexError, OverflowError):
                 # Keep the previous contents and retry this file on the next refresh.

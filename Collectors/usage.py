@@ -148,9 +148,39 @@ def gravity_usage(home):
     return None
 
 
+def opencode_usage(home):
+    cli = Path('/Applications/OpenCode.app/Contents/Resources/opencode-cli')
+    if not (home / '.local/share/opencode/opencode.db').is_file() or not cli.is_file():
+        return None
+    try:
+        result = subprocess.run([str(cli), 'api', 'GET', '/api/experimental/usage/limits'],
+                                capture_output=True, timeout=8, check=True)
+        data = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    payload = data.get('data', data) if isinstance(data, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    windows = []
+    for key, meter in (payload.get('go') or {}).items():
+        if isinstance(meter, dict):
+            stamp = meter.get('resetsAt')
+            item = window({'rolling': 'Rolling', 'weekly': 'Weekly', 'monthly': 'Monthly'}.get(key,key),
+                          meter.get('percent'), stamp / 1000 if type(stamp) in (float,int) else None)
+            if item:
+                windows.append(item)
+    for budget in payload.get('budgets') or []:
+        limit, spent = budget.get('limit'), budget.get('spent')
+        if type(limit) in (int,float) and limit > 0 and type(spent) in (int,float) and spent >= 0:
+            item = window('Monthly budget', min(100, 100 * spent / limit))
+            if item:
+                windows.append(item)
+    return dict(observed=time.time(), windows=windows)
+
+
 def read_usage(home):
     readings = {}
-    for name, reader in [('Codex', codex_usage), ('Claude Code', claude_usage), ('Antigravity', gravity_usage)]:
+    for name, reader in [('Codex', codex_usage), ('Claude Code', claude_usage), ('Antigravity', gravity_usage), ('OpenCode', opencode_usage)]:
         try:
             sample = reader(home)
             if sample and sample['windows']:

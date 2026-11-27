@@ -182,9 +182,122 @@ def gravity():
     finally:
         db.close()
 
+_opencode_cache = {}
+
+
+def opencode_history():
+    path = Path.home()/'.local/share/opencode/opencode.db'
+    if not path.is_file():
+        return [], []
+    try:
+        stamp = tuple((f.stat().st_ino, f.stat().st_mtime_ns, f.stat().st_size)
+                      for f in (path, Path(str(path) + '-wal')) if f.exists())
+        if _opencode_cache.get('stamp') == (path, stamp):
+            return _opencode_cache['value']
+        uri = path.as_uri() + '?mode=ro'
+        if not Path(str(path) + '-wal').exists():
+            uri += '&immutable=1'
+        db = sqlite3.connect(uri, uri=True, timeout=.3)
+        try:
+            db.execute('begin')
+            result = read_opencode_sessions(db)
+        finally:
+            db.close()
+        _opencode_cache.update(stamp=(path, stamp), value=result)
+        return result
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return [], []
+
+
+def opencode_question(db, sid, busy, normalized):
+    message = db.execute("""select id,json_extract(data,'$.content') from session_message
+        where session_id=? and type='assistant' and time_created>=? order by seq desc limit 1""", (sid, busy)).fetchone()
+    if not message:
+        return None
+    mid, content = message
+    parts = json.loads(content or '[]')
+    if normalized:
+        stored = [json.loads(row[0]) for row in db.execute(
+            "select data from session_part where message_id=? and type='tool' order by ordinal desc", (mid,))]
+        parts = stored or parts
+    for part in parts or []:
+        if not isinstance(part, dict) or part.get('type') != 'tool' or part.get('name') != 'question':
+            continue
+        state = part.get('state') or {}
+        if state.get('status') != 'running' or not isinstance(state.get('input'), dict):
+            continue
+        questions = state['input'].get('questions')
+        if isinstance(questions, list) and questions and isinstance(questions[0], dict):
+            text = questions[0].get('question')
+            if isinstance(text, str) and text.strip():
+                return text.strip()[:240]
+    return None
+
+
+def read_opencode_sessions(db):
+    rows, projects = {}, {}
+    tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
+    if 'project' in tables:
+        cols = {c[1] for c in db.execute("pragma table_info(project)")}
+        active = 'where time_archived is null' if 'time_archived' in cols else ''
+        for folder, name in db.execute(f'select worktree,name from project {active}'):
+            if folder and folder.startswith('/') and folder != '/':
+                projects[folder] = dict(key=folder, path=folder, name=name or Path(folder).name, source='OpenCode')
+    for table, messages in [('session', 'message'), ('session_v2', 'session_message')]:
+        if table not in tables or messages not in tables:
+            continue
+        cols = {c[1] for c in db.execute(f'pragma table_info({table})')}
+        fields = ['id', 'directory', 'title', 'time_updated', 'time_busy', 'time_idle', 'time_viewed', 'idle_outcome',
+                  'time_archived', 'parent_id']
+        columns = ','.join(f if f in cols else 'null' for f in fields)
+        for sid, folder, title, updated, busy, idle, viewed, outcome, archived, parent in db.execute(f'select {columns} from {table}'):
+            if not sid or not folder or parent:
+                continue
+            previous = rows.get(sid)
+            if previous and previous[0] > (updated or 0):
+                continue
+            if archived:
+                rows[sid] = (updated or 0, None)
+                continue
+            latest = db.execute(f'select max(time_created) from {messages} where session_id=?', (sid,)).fetchone()[0]
+            when = max(latest or 0, busy or 0, idle or 0) or updated or 0
+            preview = ''
+            if table == 'session_v2':
+                for mid, text, blocks in db.execute("""select id,substr(json_extract(data,'$.text'),1,220),
+                        json_extract(data,'$.content') from session_message where session_id=?
+                        and type in ('assistant','user') order by seq desc limit 8""", (sid,)):
+                    if isinstance(text, str) and text.strip():
+                        preview = text.strip()
+                    elif 'session_part' in tables:
+                        part = db.execute("""select substr(json_extract(data,'$.text'),1,220) from session_part
+                              where message_id=? and type='text' order by ordinal desc limit 1""", (mid,)).fetchone()
+                        preview = (part and part[0]) or ''
+                    if not preview and blocks:
+                        preview = next((b['text'][:220] for b in reversed(json.loads(blocks))
+                                        if isinstance(b,dict) and b.get('type')=='text' and isinstance(b.get('text'),str)), '')
+                    if preview:
+                        break
+            elif 'part' in tables:
+                part = db.execute("""select substr(json_extract(data,'$.text'),1,220) from part where session_id=?
+                    and json_extract(data,'$.type')='text' order by time_created desc limit 1""", (sid,)).fetchone()
+                preview = (part and part[0]) or ''
+            working = (busy or 0) > (idle or 0)
+            state = 'Working' if working else ('Failed' if outcome == 'failed' else 'Idle')
+            if working and time.time() - when/1000 > 86400:
+                state = 'Last known working'
+            question = opencode_question(db, sid, busy, 'session_part' in tables) if table == 'session_v2' and state == 'Working' else None
+            if question:
+                state = 'Needs input'
+            row = dict(app='OpenCode', key=sid, title=title or 'Untitled chat', project=folder, projectKey=folder,
+                       projectPath=folder, time=when/1000, status=state, workingSince=busy/1000 if working else None,
+                       unread=bool(idle and idle > (viewed or 0)), preview=preview[:220], requestText=question)
+            rows[sid] = (updated or 0, row)
+    return [row for _, row in rows.values() if row], list(projects.values())
+
+
 def activity_stamp(include_codex=False):
     home = Path.home()
-    databases = [home/'.gemini/antigravity/conversation_summaries.db']
+    databases = [home/'.gemini/antigravity/conversation_summaries.db', home/'.local/share/opencode/opencode.db']
     if include_codex:
         databases.extend(home/'.codex'/name for name in ('state_5.sqlite', 'thread_history_1.sqlite'))
     paths = [Path(str(db) + suffix) for db in databases for suffix in ('', '-wal')]
@@ -205,7 +318,8 @@ def snapshot_after(previous):
     while True:
         token = hashlib.sha256(repr(activity_stamp()).encode()).hexdigest()
         if token != previous or time.monotonic() >= deadline:
-            return dict(token=token, claude=registrations(), gravity=gravity(), projects=gravity_projects())
+            chats, projects = opencode_history()
+            return dict(token=token, claude=registrations(), gravity=gravity(), opencode=chats, projects=gravity_projects() + projects)
         time.sleep(0.3)
 
 

@@ -109,7 +109,7 @@ struct ShelfDisplaySettings {
 @MainActor final class WorkspaceLayout {
     private let savedKey = "savedWorkspaceFrames.v1"
     private let clients: [String]
-    init(clients: [String] = ["com.openai.codex", "com.anthropic.claudefordesktop", "com.google.antigravity",
+    init(clients: [String] = ["com.openai.codex", "com.anthropic.claudefordesktop", "com.google.antigravity", "ai.opencode.desktop",
                               "com.electron.lark", "app.zen-browser.zen"]) {
         self.clients = clients
     }

@@ -61,7 +61,7 @@ MainActor.assumeIsolated {
     search.beginSearch()
     precondition(search.query.isEmpty && search.results == [named])
     search.search("/new")
-    precondition(search.newChatChoices == [.claude, .codex, .antigravity] && search.id == NewChatApp.claude.id)
+    precondition(search.newChatChoices == [.claude, .codex, .antigravity, .opencode] && search.id == NewChatApp.claude.id)
     precondition(search.slot(for: NewChatApp.antigravity.id) == 3)
     search.step(1, in: search.results)
     search.updateSource([])
@@ -108,7 +108,7 @@ MainActor.assumeIsolated {
     search.pickProject(.antigravity)
     precondition(search.id == agProject.id && search.field.stringValue == "/new antigravity @")
     search.search("@")
-    precondition(search.newChatChoices == [.antigravity, .codex, .claude])
+    precondition(search.newChatChoices == [.antigravity, .codex, .claude, .opencode])
     for prefix in ["@a", "@AG", "/new @ag"] {
         search.search(prefix)
         precondition(search.newChatChoices == [.antigravity])
@@ -283,3 +283,12 @@ let sessionGravity = QuotaWindow(name: "Group A · 5 hours", used: 85, reset: ni
 let gravityReading = PlanReading(observed: 9990, windows: [sessionGravity, otherWeekly, weeklyGravity])
 precondition(gravityReading.summaryWindow(for: .antigravity, at: usageDate) == weeklyGravity)
 precondition(PlanReading(observed: 9990, windows: [sessionGravity]).summaryWindow(for: .antigravity, at: usageDate) == nil)
+
+precondition(NewChatApp.choices(for: "@oc") == [.opencode])
+precondition(NewChatApp.choices(for: "@open") == [.opencode])
+let ocDirectory = "/tmp/Design + Research"
+let ocURL = OpenCode.draftURL(directory: ocDirectory)!
+precondition(ocURL.host == "new-session" && ocURL.absoluteString.contains("%2B"))
+precondition(URLComponents(url: ocURL, resolvingAgainstBaseURL: false)?.queryItems?.first?.value == ocDirectory)
+precondition(OpenCode.terminalCommand(directory: ocDirectory, session: "ses_demo", host: "-bad", localCLI: nil) == nil)
+precondition(OpenCode.terminalCommand(directory: ocDirectory, session: "ses_demo", host: nil, localCLI: "/bin/opencode")!.hasSuffix("'--session' 'ses_demo'"))

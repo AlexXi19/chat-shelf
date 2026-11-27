@@ -80,13 +80,14 @@ struct PlanUsageBar: View {
 
     private func tint(_ app: NewChatApp) -> Color {
         switch app {
+        case .opencode: return ShelfPalette.rgb(scheme == .dark ? 0xBED3C6 : 0x446555)
         case .codex: return ShelfPalette.rgb(scheme == .dark ? 0x8CB4EE : 0x4168A7)
         case .claude: return ShelfPalette.rgb(scheme == .dark ? 0xDC9D82 : 0xA25C42)
         case .antigravity: return ShelfPalette.rgb(scheme == .dark ? 0xB8A1DB : 0x795B9D)
         }
     }
 
-    private func summary(_ app: NewChatApp, now: Date, tight: Bool) -> some View {
+    private func summary(_ app: NewChatApp, now: Date, tight: Bool, stacked: Bool) -> some View {
         let reading = readings[app.rawValue]
         let quota = reading?.summaryWindow(for: app, at: now)
         let age = reading?.ageLabel(at: now)
@@ -96,7 +97,8 @@ struct PlanUsageBar: View {
                       countdown.map { "Resets in " + $0 }, age.map { "Updated " + $0 + " ago" }]
             .compactMap { $0 }.joined(separator: " · ")
         return Button { expanded = app } label: {
-            HStack(spacing: tight ? 1 : 2) {
+            let layout = stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: tight ? 1 : 2))
+            layout {
                 if let icon = SourceIcons.icons[app.bundle] {
                     Image(nsImage: icon).resizable().frame(width: tight ? 10 : 12, height: tight ? 10 : 12)
                 } else {
@@ -181,9 +183,11 @@ struct PlanUsageBar: View {
         }
     }
 
-    private func toolbar(at now: Date, tight: Bool) -> some View {
+    private func toolbar(at now: Date, tight: Bool, stacked: Bool = false) -> some View {
         HStack(spacing: tight ? 1 : (compact ? 2 : 5)) {
-            ForEach(NewChatApp.allCases) { app in summary(app, now: now, tight: tight) }
+            ForEach(NewChatApp.allCases.filter { $0 != .opencode || readings[$0.rawValue] != nil }) { app in
+                summary(app, now: now, tight: tight, stacked: stacked)
+            }
             Rectangle().fill(.secondary.opacity(0.3)).frame(width: 1, height: 12)
             tokenButton
         }.fixedSize()
@@ -194,6 +198,7 @@ struct PlanUsageBar: View {
             ViewThatFits(in: .horizontal) {
                 toolbar(at: context.date, tight: false)
                 toolbar(at: context.date, tight: true)
+                toolbar(at: context.date, tight: true, stacked: true)
             }
         }
     }

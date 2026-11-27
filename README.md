@@ -1,6 +1,6 @@
 # Chat Shelf
 
-Chat Shelf is a small, floating macOS sidebar for conversations in Codex, Claude Code in Claude Desktop, and Antigravity. It puts working chats first and shows the latest activity, unread marks, and requests for input when the source app exposes them. Select a row to open the conversation and focus its composer. The pointer stays where you left it.
+Chat Shelf is a small, floating macOS sidebar for conversations in Codex, Claude Code in Claude Desktop, Antigravity, and OpenCode. It puts working chats first and shows the latest activity, unread marks, and requests for input when the source app exposes them. Select a row to open the conversation and focus its composer. The pointer stays where you left it.
 
 <img src="docs/images/shelf.png" width="365" alt="Chat Shelf with two working chats, an unread reply, and recent conversations from three apps.">
 
@@ -37,6 +37,8 @@ For regular use, quit Chat Shelf, move the built app into Applications, and laun
 - **Start a chat** with `/new` or type `@` to autocomplete an app. Press Tab to choose a project, then Return to open the native composer for typing or pasting an image. App and workspace choices are ordered by their latest chat activity or selection in Chat Shelf. The shelf remembers selections across restarts and tracks each SSH workspace separately from its local copy. Results show the machine beside each project. Type `@local` or `@remote` to narrow the list. For example, `@codex @remote @demo` finds a project saved in Codex’s SSH connections, even before it has a chat. For SSH, Chat Shelf opens a new Codex composer and uses its location and project controls through macOS Accessibility. `@agy @local @demo` selects a local Antigravity project. Remote Antigravity launch uses the project sidebar in the corresponding open SSH workspace.
 - A working timer uses the source's start time when available. A trailing **+** means Chat Shelf first observed the chat working that long ago. Other rows show the time of the last recorded activity. Hover over a row for more detail.
 
+Type `@oc` or `@opencode` to start OpenCode. Select a project on this Mac to open a desktop draft, or an SSH project to start OpenCode in Terminal on that machine. CLI-only local installations can use Terminal as well.
+
 The launcher shows the machine and path for each matching workspace.
 
 <img src="docs/images/launcher.png" width="520" alt="The Codex launcher lists the storefront workspace on this Mac and on an SSH host, with keyboard controls below.">
@@ -51,6 +53,7 @@ The default feed stays on your Mac. Chat Shelf checks for changes to local statu
 | Codex | The desktop app's thread, turn, and read-receipt databases under `~/.codex`. The reader currently expects `state_5.sqlite` and `thread_history_1.sqlite`. | Opens the thread with a Codex link. During an active turn, a question badge and preview identify structured async questions until Codex records the matching answer or the turn ends. A UI-only skip can leave the badge visible for the rest of that turn. |
 | Claude Code | Claude Desktop's Code session metadata, unread state from a memory copy of its LevelDB, and live registrations under `~/.claude/sessions`. A recent matching transcript entry can supply the pending question or approval. | Opens the session in Claude Desktop. Standalone terminal sessions without Desktop metadata do not appear. |
 | Antigravity | The conversation summary database, annotations, and recent transcript excerpts under `~/.gemini/antigravity`. | Finds the conversation link through Accessibility in the open workspace window. |
+| OpenCode | Local and configured SSH session databases. Reads both legacy and v2 history and merges migrated messages by ID. The v2 records supply activity and read timestamps. | Opens a matching desktop tab or uses OpenCode’s session search and verifies the session ID. As a fallback, Terminal runs OpenCode with the exact session ID on the selected machine. |
 
 You can use any subset of the apps. An empty first launch shows **No recent chats**. These readers depend on the source apps' on-disk formats and window structure. If a source app update breaks an integration, the other readers continue independently. A chat's project may need to be open in Antigravity before Chat Shelf can focus it.
 
@@ -60,11 +63,13 @@ The toolbar shows a remaining percentage beside each app icon. Antigravity uses 
 
 Chat Shelf checks once a minute on this Mac. Codex usage comes from rate-limit events in recent local sessions, Claude usage from Claude Desktop’s saved plan history, and Antigravity usage from the running local app’s quota service. Claude can show an older reading until Desktop records another sample.
 
+OpenCode contributes its recorded input, output, reasoning, and cached tokens to the weekly breakdown. When OpenCode Desktop reports a Go allowance or Console budget, its remaining percentage also appears in the toolbar.
+
 The **7d** figure in the same toolbar counts recorded tokens over the last 168 hours, including cached input. Click it for the exact total, per-app counts, cache share, and refresh time. Chat Shelf refreshes this figure every ten minutes and reuses unchanged files. It merges matching records from this Mac and the configured SSH host. A ≥ prefix marks partial coverage. The SSH reader sends only file signatures, hashed record IDs, timestamps, and counters.
 
 ### Optional SSH workspace
 
-To include remote Antigravity chats and live status for Claude Desktop sessions associated with a remote host, put the following in `~/Library/Application Support/Chat Shelf/config.json`. Create the directory if needed and replace the example alias with one from your own SSH config.
+To include remote OpenCode and Antigravity chats and live status for Claude Desktop sessions associated with a remote host, put the following in `~/Library/Application Support/Chat Shelf/config.json`. Create the directory if needed and replace the example alias with one from your own SSH config.
 
 ```json
 {"ssh_host": "my-devbox"}

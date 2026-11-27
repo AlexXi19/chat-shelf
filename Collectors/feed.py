@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from usage import read_usage
 from tokens import TokenHistory
-from remote import registrations, gravity, gravity_projects, activity_stamp
+from remote import registrations, gravity, gravity_projects, activity_stamp, opencode_history
 
 HOME = Path.home()
 REMOTE = Path(__file__).with_name('remote.py')
@@ -292,6 +292,11 @@ def remote_snapshot(host, token=None):
             isinstance(row, dict) and all(isinstance(row.get(k), str) for k in ('key', 'title', 'project', 'status'))
             and isinstance(row.get('time'), (int, float)) for row in messages):
         raise ValueError('Invalid remote conversation list')
+    sessions = snapshot.get('opencode', [])
+    if not isinstance(sessions, list) or not all(isinstance(row, dict)
+            and all(isinstance(row.get(k), str) for k in ('key', 'title', 'project', 'status'))
+            and isinstance(row.get('time'), (int, float)) for row in sessions):
+        raise ValueError('Invalid remote OpenCode list')
     projects = snapshot.get('projects', [])
     if not isinstance(projects, list) or not all(
             isinstance(project, dict) and all(isinstance(project.get(key), str) for key in ('key', 'name'))
@@ -384,7 +389,12 @@ def frame(remote=None, host=None, online=False, notice=''):
     for row in rows:
         if row['app']=='Antigravity':
             row['preview']=excerpt(row.get('preview'))
-    projects = gravity_projects() + codex_ssh_projects()
+    local_chats, local_projects = opencode_history()
+    rows.extend(local_chats)
+    if host:
+        rows.extend(dict(row, host=host, projectHost=host, status=row['status'] if online else 'Offline')
+                    for row in remote.get('opencode', []))
+    projects = gravity_projects() + codex_ssh_projects() + local_projects
     if host:
         projects.extend(dict(project, host=host) for project in remote.get('projects', []))
     return {'rows':rows,'notice':' · '.join(errors), 'projects':projects}

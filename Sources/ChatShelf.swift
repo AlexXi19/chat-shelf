@@ -60,7 +60,7 @@ struct Chat: Decodable, Identifiable, Hashable {
         return folder.isEmpty || folder == app || folder == "Recents" ? app : app + " · " + folder
     }
     var id: String { app + ":" + (host ?? "") + ":" + key }
-    var bundle: String { app == "Codex" ? "com.openai.codex" : app == "Claude Code" ? "com.anthropic.claudefordesktop" : "com.google.antigravity" }
+    var bundle: String { NewChatApp(rawValue: app)?.bundle ?? "" }
 
 }
 struct SavedProject: Decodable, Equatable {
@@ -274,6 +274,13 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
         opening?.cancel()
         feedback = ""
         opening = Task {
+            if source == .opencode, project?.host != nil || NSWorkspace.shared.urlForApplication(withBundleIdentifier: source.bundle) == nil {
+                do {
+                    try await OpenCode.openTerminal(directory: project?.path ?? NSHomeDirectory(), session: nil, host: project?.host)
+                    newChatStarted.send()
+                } catch { feedback = error.localizedDescription }
+                return
+            }
             guard let target = NSWorkspace.shared.urlForApplication(withBundleIdentifier: source.bundle) else {
                 feedback = source.rawValue + " is unavailable."
                 return
@@ -379,6 +386,18 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
     }
     func pause(_ ms:Int) async { try? await Task.sleep(nanoseconds:UInt64(ms)*1_000_000) }
     func open(_ chat: Chat) async {
+        if chat.app == NewChatApp.opencode.rawValue {
+            let unique = !rows.contains { $0.app == chat.app && $0.id != chat.id && $0.title.localizedCaseInsensitiveContains(chat.title) }
+            if !(await OpenCode.focusVisibleChat(chat, uniqueTitle: unique)) {
+                guard !Task.isCancelled else { return }
+                do {
+                    try await OpenCode.openTerminal(directory: chat.projectPath ?? chat.project, session: chat.key, host: chat.host)
+                } catch { feedback = error.localizedDescription; return }
+            }
+            feedback = ""
+            UserDefaults.standard.set(chat.id, forKey: "lastFocusedChat")
+            return
+        }
         guard let target = NSWorkspace.shared.urlForApplication(withBundleIdentifier:chat.bundle) else { feedback = "App unavailable"; return }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
@@ -494,7 +513,7 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
 enum SourceIcons {
     static let icons: [String: NSImage] = {
         var result: [String: NSImage] = [:]
-        for bundle in ["com.openai.codex", "com.anthropic.claudefordesktop", "com.google.antigravity"] {
+        for bundle in NewChatApp.allCases.map(\.bundle) {
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) {
                 result[bundle] = NSWorkspace.shared.icon(forFile: url.path)
             }
@@ -534,6 +553,7 @@ enum ShelfPalette {
     }
     static func source(_ app: String) -> Color {
         switch app {
+        case "OpenCode": return rgb(0xA3B7AA)
         case "Antigravity": return rgb(0xBB9AF7)
         case "Claude Code": return rgb(0xFF9E64)
         case "Codex": return rgb(0x7AA2F7)
@@ -776,13 +796,14 @@ struct ChatRow: View {
 }
 
 enum NewChatApp: String, CaseIterable, Identifiable {
-    case codex = "Codex", claude = "Claude Code", antigravity = "Antigravity"
+    case codex = "Codex", claude = "Claude Code", antigravity = "Antigravity", opencode = "OpenCode"
 
     var id: String { "new:" + rawValue }
     var bundle: String {
         switch self {
         case .codex: return "com.openai.codex"
         case .claude: return "com.anthropic.claudefordesktop"
+        case .opencode: return OpenCode.bundle
         case .antigravity: return "com.google.antigravity"
         }
     }
@@ -790,6 +811,7 @@ enum NewChatApp: String, CaseIterable, Identifiable {
         switch self {
         case .codex: return URL(string: "codex://threads/new")!
         case .claude: return URL(string: "claude://code/new")!
+        case .opencode: return OpenCode.draftURL(directory: NSHomeDirectory())!
         case .antigravity: return URL(string: "antigravity://open")!
         }
     }
@@ -797,6 +819,7 @@ enum NewChatApp: String, CaseIterable, Identifiable {
         switch self {
         case .codex: return "@codex"
         case .claude: return "@claude"
+        case .opencode: return "@opencode"
         case .antigravity: return "@agy"
         }
     }
@@ -821,6 +844,7 @@ enum NewChatApp: String, CaseIterable, Identifiable {
             guard parts.count == 2, parts[0] == "/new" else { return nil }
             name = String(parts[1])
         }
+        if name == "oc" { return [.opencode] }
         return allCases.filter {
             $0.rawValue.lowercased().hasPrefix(name) || $0.mention.dropFirst().hasPrefix(name)
         }
@@ -877,7 +901,7 @@ struct LaunchProject: Identifiable, Hashable {
         case .antigravity:
             guard let key = chat.projectKey, UUID(uuidString: key) != nil else { return nil }
             self.key = key
-        case .codex, .claude:
+        case .codex, .claude, .opencode:
             guard !path.isEmpty, app != .codex || host == nil else { return nil }
             self.key = chat.projectKey ?? path
         }
@@ -889,6 +913,8 @@ struct LaunchProject: Identifiable, Hashable {
         guard var link = URLComponents(url: app.composerURL, resolvingAgainstBaseURL: false) else { return nil }
         var items: [URLQueryItem]
         switch app {
+        case .opencode:
+            return host == nil ? OpenCode.draftURL(directory: path) : nil
         case .codex:
             if host != nil { return app.composerURL }
             items = [.init(name: "path", value: path)]
