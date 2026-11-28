@@ -134,6 +134,54 @@ func idInURL(_ raw: String, _ key: String) -> Bool {
 func linkFor(_ root: AXUIElement, _ chat: Chat) -> AXUIElement? {
     find(root) { e, role in role == "AXLink" && (idInURL(string(e,"AXURL"),chat.key) || idInURL(string(e,"AXValue"),chat.key)) }
 }
+private func gravitySearchField(_ window: AXUIElement) -> AXUIElement? {
+    guard let dialog = find(window, limit: 150, { e, role in
+        role == "AXGroup" && string(e, "AXSubrole") == "AXApplicationDialog"
+    }) else { return nil }
+    return find(dialog, limit: 50) { e, role in
+        guard role == "AXComboBox" || role == "AXTextField" else { return false }
+        let label = ["AXPlaceholderValue", "AXDescription", "AXTitle"].map { string(e, $0) }.joined(separator: " ").lowercased()
+        return label.contains("search") && label.contains("conversation")
+    }
+}
+
+private func dismissGravitySearch(_ field: AXUIElement, app: NSRunningApplication) {
+    guard app.isActive, editorIsFocused(field, app: app) else { return }
+    for down in [true, false] {
+        CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Escape), keyDown: down)?.postToPid(app.processIdentifier)
+    }
+}
+
+func gravityResultIndex(labels: [[String]], title: String, project: String, uniqueOnHost: Bool) -> Int? {
+    let matches = labels.indices.filter { labels[$0].first == title }
+    let scoped = matches.filter { labels[$0].dropFirst().first == project }
+    if scoped.count == 1 { return scoped[0] }
+    return uniqueOnHost && matches.count == 1 ? matches[0] : nil
+}
+
+private func gravitySearchResult(_ field: AXUIElement, chat: Chat, uniqueOnHost: Bool) -> AXUIElement? {
+    guard let list = (attribute(field, "AXLinkedUIElements") as? [AXUIElement])?.first(where: { string($0, "AXRole") == "AXList" })
+    else { return nil }
+    if let link = linkFor(list, chat) { return link }
+    // Electron exposes each option as pressable static text, with child labels for title and project.
+    var queue = children(list), options: [AXUIElement] = [], labels: [[String]] = []
+    var index = 0
+    while index < queue.count && index < 500 {
+        let node = queue[index]
+        index += 1
+        let role = string(node, "AXRole")
+        if role == "AXGroup" { queue.append(contentsOf: children(node)); continue }
+        guard role == "AXStaticText" || role == "AXButton" else { continue }
+        var actions: CFArray?
+        AXUIElementCopyActionNames(node, &actions)
+        guard (actions as? [String])?.contains(kAXPressAction as String) == true else { continue }
+        options.append(node)
+        labels.append(children(node).map { string($0, "AXValue") }.filter { !$0.isEmpty })
+    }
+    guard let exact = gravityResultIndex(labels: labels, title: chat.title, project: chat.project, uniqueOnHost: uniqueOnHost) else { return nil }
+    return options[exact]
+}
+
 func composer(_ root: AXUIElement) -> AXUIElement? {
     var editors:[AXUIElement] = []
     let known = find(root) { e, role in
@@ -387,6 +435,48 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
         }
     }
     func pause(_ ms:Int) async { try? await Task.sleep(nanoseconds:UInt64(ms)*1_000_000) }
+    private func switchGravityChat(_ chat: Chat, window: AXUIElement, app: NSRunningApplication) async -> Bool {
+        var field = gravitySearchField(window)
+        if field == nil {
+            let sidebar = find(window, limit: 100) { node, _ in
+                string(node, "AXDescription") == "Sidebar" || string(node, "AXTitle") == "Sidebar"
+            }
+            if let link = linkFor(sidebar ?? window, chat),
+               AXUIElementPerformAction(link, kAXPressAction as CFString) == .success { return true }
+            guard let button = find(window, limit: 200, { node, role in
+                role == "AXButton" && [string(node, "AXDescription"), string(node, "AXTitle")].contains("Search Conversations")
+            }), AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { return false }
+            for _ in 0..<12 {
+                await pause(65)
+                guard !Task.isCancelled, app.isActive else { return false }
+                field = gravitySearchField(window)
+                if field != nil { break }
+            }
+        }
+        guard let field, !Task.isCancelled, app.isActive else { return false }
+        guard AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, chat.title as CFString) == .success else {
+            dismissGravitySearch(field, app: app)
+            return false
+        }
+        let sameTitle = rows.filter { $0.app == chat.app && $0.host == chat.host && $0.title == chat.title }
+        let ambiguous = sameTitle.contains { $0.key != chat.key && $0.project == chat.project }
+        for _ in 0..<25 {
+            await pause(80)
+            guard !Task.isCancelled, app.isActive else { return false }
+            // Updating the query can replace the combobox while results are loading.
+            let current = string(field, "AXRole").isEmpty ? gravitySearchField(window) : field
+            guard let current else { continue }
+            let query = string(current, "AXValue")
+            if query.isEmpty { continue }
+            guard query == chat.title else { return false }
+            if !ambiguous, let result = gravitySearchResult(current, chat: chat, uniqueOnHost: sameTitle.count == 1),
+               AXUIElementPerformAction(result, kAXPressAction as CFString) == .success { return true }
+        }
+        if let current = gravitySearchField(window), string(current, "AXValue") == chat.title {
+            dismissGravitySearch(current, app: app)
+        }
+        return false
+    }
     func open(_ chat: Chat) async {
         if chat.app == NewChatApp.opencode.rawValue {
             let unique = !rows.contains { $0.app == chat.app && $0.id != chat.id && $0.title.localizedCaseInsensitiveContains(chat.title) }
@@ -445,26 +535,12 @@ func focusEditor(_ box:AXUIElement, app:NSRunningApplication) -> Bool {
                 let web = find(win,limit:40) { _,r in r == "AXWebArea" }
                 activeWeb = web
                 if !idInURL(web.map {string($0,"AXURL")} ?? "",chat.key) {
-                    let scope = find(win,limit:100) { e,_ in string(e,"AXDescription")=="Sidebar" || string(e,"AXTitle")=="Sidebar" }
-                    var link = linkFor(scope ?? win,chat)
-                    if link == nil {
-                        if let toggle = find(win, limit: 170, { e,r in r == "AXButton" && (string(e,"AXDescription")=="Search Conversations" || string(e,"AXTitle")=="Search Conversations") }) {
-                            AXUIElementPerformAction(toggle,kAXPressAction as CFString)
-                            await pause(200)
-                            guard !Task.isCancelled else { return }
-                            if let input = find(win, limit: 700, { e,r in
-                                ["AXTextField","AXComboBox"].contains(r) && ["AXTitle","AXDescription","AXPlaceholderValue"].map{string(e,$0)}.joined().lowercased().contains("search")
-                            }) {
-                                AXUIElementSetAttributeValue(input,kAXValueAttribute as CFString,chat.title as CFString)
-                                await pause(400)
-                                guard !Task.isCancelled else { return }
-                                link = linkFor(win,chat)
-                            }
-                        }
+                    guard await switchGravityChat(chat, window: win, app: app) else {
+                        if !Task.isCancelled { feedback = "Couldn’t select this conversation in the Antigravity workspace." }
+                        return
                     }
-                    guard let link, AXUIElementPerformAction(link,kAXPressAction as CFString) == .success else {
-                        feedback = "Open this project in the Antigravity sidebar so its chat link is available."; return
-                    }
+                } else if let field = gravitySearchField(win) {
+                    dismissGravitySearch(field, app: app)
                 }
             }
             var confirmed = !antigravity
