@@ -15,11 +15,10 @@ precondition(idInURL("127.0.0.1:43343/c/a0b1-c2d3", routeID))
 precondition(idInURL("http://localhost:43343/c/A0B1-C2D3", routeID))
 precondition(!idInURL("127.0.0.1:43343/c/a0b1-c2d30", routeID))
 
-let searchOptions = [["Other", "Demo"], ["Review", "Test"], ["Review", "Demo"]]
-precondition(gravityResultIndex(labels: searchOptions, title: "Review", project: "Demo", uniqueOnHost: false) == 2)
-precondition(gravityResultIndex(labels: searchOptions, title: "Review", project: "Missing", uniqueOnHost: false) == nil)
-precondition(gravityResultIndex(labels: [["Review details", "Demo"]], title: "Review", project: "Demo", uniqueOnHost: true) == nil)
-precondition(gravityResultIndex(labels: [["Review"]], title: "Review", project: "Demo", uniqueOnHost: true) == 0)
+precondition(AntigravityNavigation.conversationID("127.0.0.1:4321/c/ABC?project=demo") == "abc")
+precondition(AntigravityNavigation.conversationID("https://localhost:4321/?project=ABC") == nil)
+
+precondition(AntigravityNavigation.conversationID("https://example.com/c/ABC") == nil)
 
 let snapshot = """
 {"rows":[
